@@ -45,6 +45,17 @@ STATE = {
 }
 
 
+def fmt_eta(sec: float) -> str:
+    sec = max(0, int(sec))
+    if sec < 60:
+        return f"{sec}s"
+    m, s = divmod(sec, 60)
+    if m < 60:
+        return f"{m}m{s:02d}s"
+    h, m = divmod(m, 60)
+    return f"{h}h{m:02d}m"
+
+
 def log(msg: str):
     with STATE["lock"]:
         STATE["logs"].append(msg)
@@ -323,7 +334,8 @@ async def run_scan_async(targets_text: str, ports_str: str, tcp_conc: int, tcp_t
             pair_iter = ((ip, p) for ip in ips for p in ports)
             done = 0
             found_tcp = 0
-            step_report = max(1, min(500, total_tcp // 40 or 1))
+            step_report = max(1, min(300, total_tcp // 50 or 1))
+            t_s1 = time.monotonic()
 
             async def tcp_worker():
                 nonlocal done, found_tcp
@@ -350,7 +362,11 @@ async def run_scan_async(targets_text: str, ports_str: str, tcp_conc: int, tcp_t
                     done += 1
                     if done % step_report == 0 or done == total_tcp:
                         pct = int(done * 50 / total_tcp)
-                        set_progress(pct, f"Stage 1 端口扫描 {done}/{total_tcp} (开放 {found_tcp})")
+                        elapsed = max(0.01, time.monotonic() - t_s1)
+                        eta = fmt_eta((total_tcp - done) * elapsed / done)
+                        rem_ports = total_tcp - done
+                        rem_ips = max(0, len(ips) - int(done / max(1, len(ports))))
+                        set_progress(pct, f"Stage 1 端口扫描 {done}/{total_tcp} (还剩 {rem_ports} 端口 / 约 {rem_ips} IP) · 开放 {found_tcp} · 预计剩余 {eta}")
 
             workers = [asyncio.create_task(tcp_worker()) for _ in range(min(tcp_conc, total_tcp))]
             with STATE["lock"]:
@@ -377,6 +393,7 @@ async def run_scan_async(targets_text: str, ports_str: str, tcp_conc: int, tcp_t
 
     done = 0
     total_v = len(vtasks)
+    t_v0 = time.monotonic()
     for coro in asyncio.as_completed(vtasks):
         try:
             res = await coro
@@ -385,18 +402,20 @@ async def run_scan_async(targets_text: str, ports_str: str, tcp_conc: int, tcp_t
         done += 1
         if res and not STATE["stop_flag"]:
             if auto_speed:
-                set_progress(50 + int(done * 50 / total_v), f"正在测速 {res['target']}...")
+                set_progress(50 + int(done * 50 / total_v), f"正在测速 {res['target']} · 验证 {done}/{total_v} (还剩 {total_v - done} 个)")
                 res["speed_mbps"] = await speed_test_one(res["ip"], res["port"])
             with STATE["lock"]:
                 STATE["results"].append(res)
                 STATE["results"].sort(key=lambda x: (-(x["speed_mbps"] or -1), x.get("tcp_ms", x["latency_ms"])))
             spd = f"  speed={res['speed_mbps']}Mbps" if res["speed_mbps"] is not None else ""
             log(f"[+] VALID {res['target']:<22} tcp={res['tcp_ms']}ms total={res['latency_ms']}ms{spd}  exit={res['exit_ip']}  {res['colo']} {res['asn']}")
-        if done % max(1, min(20, total_v // 20 or 1)) == 0 or done == total_v:
+        if done % max(1, min(10, total_v // 20 or 1)) == 0 or done == total_v:
             with STATE["lock"]:
                 hit_n = len(STATE["results"])
             if not STATE["stop_flag"]:
-                set_progress(50 + int(done * 50 / total_v), f"Stage 2 验证 {done}/{total_v} (命中 {hit_n})")
+                elapsed = max(0.01, time.monotonic() - t_v0)
+                eta = fmt_eta((total_v - done) * elapsed / done)
+                set_progress(50 + int(done * 50 / total_v), f"Stage 2 验证 {done}/{total_v} (还剩 {total_v - done} 个) · 命中 {hit_n} · 预计剩余 {eta}")
         if STATE["stop_flag"]:
             for t in vtasks:
                 t.cancel()
@@ -425,7 +444,7 @@ async def speed_all_async(targets):
     for idx, item in enumerate(targets, 1):
         if STATE["stop_flag"]:
             break
-        set_progress(int((idx - 1) * 100 / total), f"正在测速 ({idx}/{total}): {item['target']}")
+        set_progress(int((idx - 1) * 100 / total), f"正在测速 {idx}/{total} (还剩 {total - idx + 1} 个): {item['target']}")
         mbps = await speed_test_one(item["ip"], item["port"])
         with STATE["lock"]:
             for r in STATE["results"]:

@@ -177,9 +177,27 @@ def expand_targets(items):
     return v4_nets, list(dict.fromkeys(v6_ips)), list(dict.fromkeys(direct_pairs))
 
 
+def fmt_eta(sec: float) -> str:
+    sec = max(0, int(sec))
+    if sec < 60:
+        return f"{sec}s"
+    m, s = divmod(sec, 60)
+    if m < 60:
+        return f"{m}m{s:02d}s"
+    h, m = divmod(m, 60)
+    return f"{h}h{m:02d}m"
+
+
 def run_masscan(targets, ports: str, rate: int, wait_sec: int = 2):
     if not shutil.which("masscan"):
         raise RuntimeError("masscan 未安装，请先执行 apt-get install -y masscan")
+
+    total_ips = 0
+    for t in targets:
+        try:
+            total_ips += ipaddress.ip_network(t, strict=False).num_addresses
+        except ValueError:
+            total_ips += 1
 
     with tempfile.NamedTemporaryFile("w", delete=False, suffix=".txt") as tf:
         for t in targets:
@@ -196,7 +214,7 @@ def run_masscan(targets, ports: str, rate: int, wait_sec: int = 2):
             "--wait", str(wait_sec),
             "-oL", out_file,
         ]
-        print(f"[*] Stage 1: masscan 全端口扫描 ({len(targets)} 个目标, 端口 {ports}, 速率 {rate} pps)...", flush=True)
+        print(f"[*] Stage 1: masscan 全端口扫描 ({total_ips} 个 IP, 端口 {ports}, 速率 {rate} pps)...", flush=True)
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
         buf = bytearray()
         last_pct = -1
@@ -210,10 +228,18 @@ def run_masscan(targets, ports: str, rate: int, wait_sec: int = 2):
                 if line and ("rate:" in line or "found=" in line):
                     m = re.search(r"(\d+\.\d+)%\s+done", line)
                     if m:
-                        pct = int(float(m.group(1)))
-                        if pct != last_pct and (pct % 10 == 0 or pct == 100):
+                        pct_f = float(m.group(1))
+                        pct = int(pct_f)
+                        if pct != last_pct and (pct % 2 == 0 or pct == 100):
                             last_pct = pct
-                            print(f"PROGRESS:1:{pct}:{line}", flush=True)
+                            done_ips = min(total_ips, round(total_ips * pct_f / 100.0))
+                            rem_ips = max(0, total_ips - done_ips)
+                            m_rem = re.search(r"(\d+:\d+:\d+)\s+remaining", line)
+                            rem_t = m_rem.group(1) if m_rem else "--"
+                            m_fnd = re.search(r"found=(\d+)", line)
+                            fnd = m_fnd.group(1) if m_fnd else "0"
+                            msg = f"Stage 1 扫描 {pct_f:.1f}% · 约 {done_ips}/{total_ips} 个IP (还剩 {rem_ips} 个) · 开放 {fnd} · 预计剩余 {rem_t}"
+                            print(f"PROGRESS:1:{pct}:{msg}", flush=True)
                     else:
                         print(f"    {line}", flush=True)
             else:
@@ -260,6 +286,7 @@ async def verify_all(pairs, concurrency: int, timeout: float, out_path: Path):
     valid = []
     done = 0
     total = len(tasks)
+    t_v0 = time.monotonic()
     for coro in asyncio.as_completed(tasks):
         res = await coro
         done += 1
@@ -270,9 +297,11 @@ async def verify_all(pairs, concurrency: int, timeout: float, out_path: Path):
                 f"[+] VALID {res['target']:<22} {res['latency_ms']:>4}ms  exit={res['exit_ip']}  {res['colo']} {res['asn']}",
                 flush=True,
             )
-        if done % max(1, min(20, total // 10 or 1)) == 0 or done == total:
+        if done % max(1, min(10, total // 20 or 1)) == 0 or done == total:
             pct = int(done * 100 / total)
-            print(f"PROGRESS:2:{pct}:验证进度 {done}/{total} (命中 {len(valid)})", flush=True)
+            elapsed = max(0.01, time.monotonic() - t_v0)
+            eta = fmt_eta((total - done) * elapsed / done)
+            print(f"PROGRESS:2:{pct}:Stage 2 验证 {done}/{total} (还剩 {total - done} 个) · 命中 {len(valid)} · 预计剩余 {eta}", flush=True)
     return sorted(valid, key=lambda x: x["latency_ms"])
 
 
@@ -312,9 +341,9 @@ async def scan_v6_ports(v6_ips, ports_str: str, conc: int = 400, timeout: float 
         done += 1
         if res:
             found.append(res)
-        if done % max(1, min(1000, total // 10 or 1)) == 0 or done == total:
+        if done % max(1, min(1000, total // 20 or 1)) == 0 or done == total:
             pct = int(done * 100 / total)
-            print(f"PROGRESS:1:{pct}:IPv6 端口扫描 {done}/{total} (开放 {len(found)})", flush=True)
+            print(f"PROGRESS:1:{pct}:Stage 1 IPv6扫描 {done}/{total} (还剩 {total - done} 个) · 开放 {len(found)}", flush=True)
     return found
 
 

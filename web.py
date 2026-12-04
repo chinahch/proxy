@@ -252,7 +252,7 @@ def append_log(line: str):
                     pct = 0
                 if stage_num == "1":
                     STATE["progress"] = int(pct * 0.5)
-                    STATE["stage"] = f"Stage 1 全端口扫描 ({pct}%)"
+                    STATE["stage"] = msg
                 else:
                     STATE["progress"] = 50 + int(pct * 0.5)
                     STATE["stage"] = msg
