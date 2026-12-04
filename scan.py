@@ -116,6 +116,21 @@ async def check_one(ip: str, port: int, timeout: float, ssl_ctx: ssl.SSLContext,
                     pass
 
 
+def parse_ports_list(ports_str: str):
+    """If port spec is a small explicit list (<= 32 ports), return list[int] to skip masscan."""
+    if "-" in ports_str:
+        return None
+    ports = []
+    for part in ports_str.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if not part.isdigit() or not (1 <= int(part) <= 65535):
+            return None
+        ports.append(int(part))
+    return ports if 0 < len(ports) <= 32 else None
+
+
 def expand_targets(items):
     ips_or_cidrs = []
     direct_pairs = []
@@ -136,7 +151,7 @@ def expand_targets(items):
     return ips_or_cidrs, direct_pairs
 
 
-def run_masscan(targets, ports: str, rate: int):
+def run_masscan(targets, ports: str, rate: int, wait_sec: int = 2):
     if not shutil.which("masscan"):
         raise RuntimeError("masscan 未安装，请先执行 apt-get install -y masscan")
 
@@ -152,15 +167,31 @@ def run_masscan(targets, ports: str, rate: int):
             "-iL", target_file,
             "-p", ports,
             "--rate", str(rate),
-            "--wait", "3",
+            "--wait", str(wait_sec),
             "-oL", out_file,
         ]
         print(f"[*] Stage 1: masscan 全端口扫描 ({len(targets)} 个目标, 端口 {ports}, 速率 {rate} pps)...", flush=True)
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        for line in proc.stdout:
-            line = line.strip()
-            if line and ("rate:" in line or "found=" in line):
-                print(f"    {line}", flush=True)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+        buf = bytearray()
+        last_pct = -1
+        while True:
+            ch = proc.stdout.read(1)
+            if not ch:
+                break
+            if ch in (b"\r", b"\n"):
+                line = buf.decode("utf-8", errors="ignore").strip()
+                buf.clear()
+                if line and ("rate:" in line or "found=" in line):
+                    m = re.search(r"(\d+\.\d+)%\s+done", line)
+                    if m:
+                        pct = int(float(m.group(1)))
+                        if pct != last_pct and (pct % 10 == 0 or pct == 100):
+                            last_pct = pct
+                            print(f"PROGRESS:1:{pct}:{line}", flush=True)
+                    else:
+                        print(f"    {line}", flush=True)
+            else:
+                buf.extend(ch)
         rc = proc.wait()
         if rc != 0:
             raise RuntimeError(f"masscan 退出码 {rc}")
@@ -169,7 +200,6 @@ def run_masscan(targets, ports: str, rate: int):
         if os.path.exists(out_file):
             with open(out_file, "r", encoding="utf-8", errors="ignore") as f:
                 for line in f:
-                    # open tcp <port> <ip> <timestamp>
                     parts = line.strip().split()
                     if len(parts) >= 4 and parts[0] == "open" and parts[1] == "tcp":
                         pairs.append((parts[3], int(parts[2])))
@@ -180,7 +210,20 @@ def run_masscan(targets, ports: str, rate: int):
                 os.remove(p)
 
 
-async def verify_all(pairs, concurrency: int, timeout: float):
+def save_results(out_path: Path, valid: list):
+    ordered = sorted(valid, key=lambda x: x["latency_ms"])
+    tmp_txt = out_path.with_suffix(".txt.tmp")
+    tmp_json = out_path.with_suffix(".json.tmp")
+    with open(tmp_txt, "w", encoding="utf-8") as f:
+        for item in ordered:
+            f.write(item["target"] + "\n")
+    with open(tmp_json, "w", encoding="utf-8") as f:
+        json.dump(ordered, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_txt, out_path)
+    os.replace(tmp_json, out_path.with_suffix(".json"))
+
+
+async def verify_all(pairs, concurrency: int, timeout: float, out_path: Path):
     ssl_ctx = ssl.create_default_context()
     ssl_ctx.check_hostname = False
     ssl_ctx.verify_mode = ssl.CERT_NONE
@@ -196,12 +239,14 @@ async def verify_all(pairs, concurrency: int, timeout: float):
         done += 1
         if res:
             valid.append(res)
+            save_results(out_path, valid)
             print(
                 f"[+] VALID {res['target']:<22} {res['latency_ms']:>4}ms  exit={res['exit_ip']}  {res['colo']} {res['asn']}",
                 flush=True,
             )
-        elif done % 200 == 0 or done == total:
-            print(f"[*] 验证进度: {done}/{total} (已命中 {len(valid)})", flush=True)
+        if done % max(1, min(20, total // 10 or 1)) == 0 or done == total:
+            pct = int(done * 100 / total)
+            print(f"PROGRESS:2:{pct}:验证进度 {done}/{total} (命中 {len(valid)})", flush=True)
     return sorted(valid, key=lambda x: x["latency_ms"])
 
 
@@ -212,7 +257,7 @@ def main():
     parser.add_argument("-p", "--ports", default="1-65535", help="扫描端口范围，默认 1-65535")
     parser.add_argument("-r", "--rate", type=int, default=10000, help="masscan 发包速率 (pps)，默认 10000")
     parser.add_argument("-c", "--concurrency", type=int, default=150, help="ProxyIP TLS/HTTP 验证并发数，默认 150")
-    parser.add_argument("-t", "--timeout", type=float, default=4.0, help="单端口验证超时时间(秒)，默认 4.0")
+    parser.add_argument("-t", "--timeout", type=float, default=6.0, help="单端口验证超时时间(秒)，默认 6.0")
     parser.add_argument("-o", "--output", default="/opt/proxyip-scanner/results/latest_valid.txt", help="输出有效 IP:Port 文件路径")
     args = parser.parse_args()
 
@@ -225,37 +270,41 @@ def main():
         parser.print_help()
         sys.exit(1)
 
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    save_results(out_path, [])
+
     ips_or_cidrs, direct_pairs = expand_targets(raw_items)
     open_pairs = list(direct_pairs)
 
     t_start = time.monotonic()
+    small_ports = parse_ports_list(args.ports)
     if ips_or_cidrs:
-        scanned = run_masscan(ips_or_cidrs, args.ports, args.rate)
-        print(f"[*] Stage 1 完成: 共发现 {len(scanned)} 个开放端口", flush=True)
-        open_pairs.extend(scanned)
+        if small_ports is not None and len(ips_or_cidrs) <= 64:
+            # Small explicit port list: skip masscan wait and probe directly
+            for net_str in ips_or_cidrs:
+                net = ipaddress.ip_network(net_str, strict=False)
+                if net.num_addresses <= 256:
+                    for ip_obj in net.hosts() if net.num_addresses > 2 else [net.network_address]:
+                        for pt in small_ports:
+                            open_pairs.append((str(ip_obj), pt))
+            print(f"[*] 少端口模式: 跳过 masscan，直接并发检测 {len(open_pairs)} 个目标...", flush=True)
+        else:
+            scanned = run_masscan(ips_or_cidrs, args.ports, args.rate)
+            print(f"[*] Stage 1 完成: 共发现 {len(scanned)} 个开放端口", flush=True)
+            open_pairs.extend(scanned)
 
     open_pairs = list(dict.fromkeys(open_pairs))
     if not open_pairs:
         print("[-] 未发现任何开放端口，扫描结束。", flush=True)
         sys.exit(0)
 
-    print(f"[*] Stage 2: 开始校验 {len(open_pairs)} 个开放端口 (探针 {PROBE_HOST}, 并发 {args.concurrency})...", flush=True)
-    valid = asyncio.run(verify_all(open_pairs, args.concurrency, args.timeout))
-
-    out_path = Path(args.output)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as f:
-        for item in valid:
-            f.write(item["target"] + "\n")
-
-    detail_path = out_path.with_suffix(".json")
-    with open(detail_path, "w", encoding="utf-8") as f:
-        json.dump(valid, f, ensure_ascii=False, indent=2)
+    print(f"[*] Stage 2: 开始校验 {len(open_pairs)} 个目标 (探针 {PROBE_HOST}, 并发 {args.concurrency})...", flush=True)
+    valid = asyncio.run(verify_all(open_pairs, args.concurrency, args.timeout, out_path))
+    save_results(out_path, valid)
 
     elapsed = time.monotonic() - t_start
-    print(f"\n[✓] 扫描完成！耗时 {elapsed:.1f}s | 开放端口 {len(open_pairs)} | 有效 ProxyIP {len(valid)}", flush=True)
-    print(f"[✓] 结果文件: {out_path}", flush=True)
-    print(f"[✓] 详情 JSON: {detail_path}", flush=True)
+    print(f"[✓] 扫描完成！耗时 {elapsed:.1f}s | 检测 {len(open_pairs)} | 有效 ProxyIP {len(valid)}", flush=True)
 
 
 if __name__ == "__main__":
