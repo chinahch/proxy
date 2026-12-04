@@ -181,7 +181,12 @@ async def check_proxy(ip: str, port: int, timeout: float, ssl_ctx: ssl.SSLContex
         writer = None
         try:
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(ip, port, ssl=ssl_ctx, server_hostname=PROBE_HOST),
+                asyncio.open_connection(ip, port),
+                timeout=timeout,
+            )
+            tcp_ms = int((time.monotonic() - t0) * 1000)
+            await asyncio.wait_for(
+                writer.start_tls(ssl_ctx, server_hostname=PROBE_HOST),
                 timeout=timeout,
             )
             writer.write(PROBE_REQ)
@@ -216,6 +221,7 @@ async def check_proxy(ip: str, port: int, timeout: float, ssl_ctx: ssl.SSLContex
                 "target": format_target(ip, port),
                 "ip": ip,
                 "port": port,
+                "tcp_ms": tcp_ms,
                 "latency_ms": total_ms,
                 "exit_ip": exit_ip,
                 "colo": payload.get("colo") or payload.get("country") or payload.get("region") or "",
@@ -350,9 +356,9 @@ async def run_scan_async(targets_text: str, ports_str: str, tcp_conc: int, tcp_t
                 res["speed_mbps"] = await speed_test_one(res["ip"], res["port"])
             with STATE["lock"]:
                 STATE["results"].append(res)
-                STATE["results"].sort(key=lambda x: (-(x["speed_mbps"] or -1), x["latency_ms"]))
+                STATE["results"].sort(key=lambda x: (-(x["speed_mbps"] or -1), x.get("tcp_ms", x["latency_ms"])))
             spd = f"  speed={res['speed_mbps']}Mbps" if res["speed_mbps"] is not None else ""
-            log(f"[+] VALID {res['target']:<22} {res['latency_ms']:>4}ms{spd}  exit={res['exit_ip']}  {res['colo']} {res['asn']}")
+            log(f"[+] VALID {res['target']:<22} tcp={res['tcp_ms']}ms total={res['latency_ms']}ms{spd}  exit={res['exit_ip']}  {res['colo']} {res['asn']}")
         if done % max(1, min(20, total_v // 20 or 1)) == 0 or done == total_v:
             with STATE["lock"]:
                 hit_n = len(STATE["results"])
@@ -481,7 +487,7 @@ HTML = r"""<!doctype html>
   <div class="card">
     <label><span>有效 ProxyIP 结果 (<b id="hitCount">0</b>) — 已按测速/延迟自动排序</span><span style="font-size:12px">点击 IP 可复制</span></label>
     <table>
-      <thead><tr><th>IP:Port</th><th>握手延迟</th><th>下载测速</th><th>出口 IP</th><th>地区 / ASN</th><th>操作</th></tr></thead>
+      <thead><tr><th>IP:Port</th><th>TCP 延迟</th><th>代理耗时</th><th>下载测速</th><th>出口 IP</th><th>地区 / ASN</th><th>操作</th></tr></thead>
       <tbody id="tbody"></tbody>
     </table>
   </div>
@@ -594,7 +600,7 @@ async function poll(){
     }
 
     const results = d.results || [];
-    const sig = results.map(r=>`${r.target}:${r.latency_ms}:${r.speed_mbps}`).join('|');
+    const sig = results.map(r=>`${r.target}:${r.tcp_ms}:${r.latency_ms}:${r.speed_mbps}`).join('|');
     if(sig !== lastSig){
       lastSig = sig;
       lastResults = results;
@@ -603,7 +609,8 @@ async function poll(){
         const spd = r.speed_mbps === null ? '<span style="color:#64748b">未测速</span>' : `<span class="spd">${r.speed_mbps} Mbps</span>`;
         return `<tr>
           <td style="cursor:pointer" onclick="copyText('${r.target}','已复制 ${r.target}')">${r.target}</td>
-          <td>${r.latency_ms} ms</td>
+          <td>${r.tcp_ms ?? r.latency_ms} ms</td>
+          <td style="color:#94a3b8">${r.latency_ms} ms</td>
           <td>${spd}</td>
           <td>${r.exit_ip}</td>
           <td>${r.colo||''} ${r.asn||''}</td>
