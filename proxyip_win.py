@@ -39,6 +39,8 @@ STATE = {
     "logs": [],
     "log_offset": 0,
     "results": [],
+    "loop": None,
+    "active_tasks": set(),
     "lock": threading.Lock(),
 }
 
@@ -295,6 +297,11 @@ async def speed_test_one(ip: str, port: int, max_sec: float = 10.0):
 
 
 async def run_scan_async(targets_text: str, ports_str: str, tcp_conc: int, tcp_timeout: float, verify_conc: int, verify_timeout: float, auto_speed: bool):
+    loop = asyncio.get_running_loop()
+    with STATE["lock"]:
+        STATE["loop"] = loop
+        STATE["active_tasks"] = set()
+
     ips, direct_pairs = expand_targets(targets_text)
     ports = parse_ports(ports_str)
     if not ips and not direct_pairs:
@@ -313,23 +320,44 @@ async def run_scan_async(targets_text: str, ports_str: str, tcp_conc: int, tcp_t
         else:
             total_tcp = len(ips) * len(ports)
             log(f"[*] Stage 1: 开始 TCP 端口扫描 ({len(ips)} 个 IP × {len(ports)} 端口 = {total_tcp})...")
-            sem = asyncio.Semaphore(tcp_conc)
-            tasks = [asyncio.create_task(tcp_probe(ip, p, tcp_timeout, sem)) for ip in ips for p in ports]
+            pair_iter = ((ip, p) for ip in ips for p in ports)
             done = 0
             found_tcp = 0
-            for coro in asyncio.as_completed(tasks):
-                res = await coro
-                done += 1
-                if res:
-                    open_pairs.append(res)
-                    found_tcp += 1
-                if done % max(1, min(500, total_tcp // 40 or 1)) == 0 or done == total_tcp:
-                    pct = int(done * 50 / total_tcp)
-                    set_progress(pct, f"Stage 1 端口扫描 {done}/{total_tcp} (开放 {found_tcp})")
-                if STATE["stop_flag"]:
-                    for t in tasks:
-                        t.cancel()
-                    break
+            step_report = max(1, min(500, total_tcp // 40 or 1))
+
+            async def tcp_worker():
+                nonlocal done, found_tcp
+                while not STATE["stop_flag"]:
+                    try:
+                        ip, p = next(pair_iter)
+                    except StopIteration:
+                        return
+                    writer = None
+                    try:
+                        _, writer = await asyncio.wait_for(asyncio.open_connection(ip, p), timeout=tcp_timeout)
+                        open_pairs.append((ip, p))
+                        found_tcp += 1
+                    except asyncio.CancelledError:
+                        return
+                    except Exception:
+                        pass
+                    finally:
+                        if writer is not None:
+                            try:
+                                writer.close()
+                            except Exception:
+                                pass
+                    done += 1
+                    if done % step_report == 0 or done == total_tcp:
+                        pct = int(done * 50 / total_tcp)
+                        set_progress(pct, f"Stage 1 端口扫描 {done}/{total_tcp} (开放 {found_tcp})")
+
+            workers = [asyncio.create_task(tcp_worker()) for _ in range(min(tcp_conc, total_tcp))]
+            with STATE["lock"]:
+                STATE["active_tasks"] = set(workers)
+            await asyncio.gather(*workers, return_exceptions=True)
+            with STATE["lock"]:
+                STATE["active_tasks"] = set()
             log(f"[*] Stage 1 完成：共发现 {found_tcp} 个开放端口")
 
     open_pairs = list(dict.fromkeys(open_pairs))
@@ -344,14 +372,19 @@ async def run_scan_async(targets_text: str, ports_str: str, tcp_conc: int, tcp_t
     ssl_ctx.verify_mode = ssl.CERT_NONE
     vsem = asyncio.Semaphore(verify_conc)
     vtasks = [asyncio.create_task(check_proxy(ip, p, verify_timeout, ssl_ctx, vsem)) for ip, p in open_pairs]
+    with STATE["lock"]:
+        STATE["active_tasks"] = set(vtasks)
 
     done = 0
     total_v = len(vtasks)
     for coro in asyncio.as_completed(vtasks):
-        res = await coro
+        try:
+            res = await coro
+        except asyncio.CancelledError:
+            res = None
         done += 1
-        if res:
-            if auto_speed and not STATE["stop_flag"]:
+        if res and not STATE["stop_flag"]:
+            if auto_speed:
                 set_progress(50 + int(done * 50 / total_v), f"正在测速 {res['target']}...")
                 res["speed_mbps"] = await speed_test_one(res["ip"], res["port"])
             with STATE["lock"]:
@@ -362,17 +395,21 @@ async def run_scan_async(targets_text: str, ports_str: str, tcp_conc: int, tcp_t
         if done % max(1, min(20, total_v // 20 or 1)) == 0 or done == total_v:
             with STATE["lock"]:
                 hit_n = len(STATE["results"])
-            set_progress(50 + int(done * 50 / total_v), f"Stage 2 验证 {done}/{total_v} (命中 {hit_n})")
+            if not STATE["stop_flag"]:
+                set_progress(50 + int(done * 50 / total_v), f"Stage 2 验证 {done}/{total_v} (命中 {hit_n})")
         if STATE["stop_flag"]:
             for t in vtasks:
                 t.cancel()
             break
 
-    elapsed = time.monotonic() - t0
     with STATE["lock"]:
+        STATE["active_tasks"] = set()
+        STATE["loop"] = None
         hit_n = len(STATE["results"])
-    log(f"[OK] 扫描完成！耗时 {elapsed:.1f}s | 有效 ProxyIP {hit_n}")
-    set_progress(100, f"完成（耗时 {elapsed:.1f}s，命中 {hit_n}）")
+    if not STATE["stop_flag"]:
+        elapsed = time.monotonic() - t0
+        log(f"[OK] 扫描完成！耗时 {elapsed:.1f}s | 有效 ProxyIP {hit_n}")
+        set_progress(100, f"完成（耗时 {elapsed:.1f}s，命中 {hit_n}）")
 
 
 def scan_worker(*args):
@@ -703,6 +740,13 @@ class Handler(BaseHTTPRequestHandler):
             with STATE["lock"]:
                 STATE["stop_flag"] = True
                 STATE["stage"] = "已停止"
+                loop = STATE["loop"]
+                tasks = list(STATE["active_tasks"])
+            if loop and tasks:
+                try:
+                    loop.call_soon_threadsafe(lambda: [t.cancel() for t in tasks])
+                except Exception:
+                    pass
             log("[!] 用户手动停止任务")
             return self.send_json(200, {"ok": True})
         elif self.path == "/api/speed_all":
