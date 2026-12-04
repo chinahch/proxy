@@ -96,7 +96,7 @@ async def check_one(ip: str, port: int, timeout: float, ssl_ctx: ssl.SSLContext,
                 return None
 
             return {
-                "target": f"{ip}:{port}",
+                "target": format_target(ip, port),
                 "ip": ip,
                 "port": port,
                 "latency_ms": total_ms,
@@ -131,24 +131,50 @@ def parse_ports_list(ports_str: str):
     return ports if 0 < len(ports) <= 32 else None
 
 
+def format_target(ip: str, port: int) -> str:
+    return f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
+
+
 def expand_targets(items):
-    ips_or_cidrs = []
+    v4_nets = []
+    v6_ips = []
     direct_pairs = []
     for raw in items:
         s = raw.strip().split("#")[0].strip()
         if not s:
             continue
-        if ":" in s and not s.startswith("[") and s.count(":") == 1:
+        if s.startswith("["):
+            m = re.match(r"^\[([^\]]+)\](?::(\d{1,5}))?$", s)
+            if m:
+                host, p = m.group(1), m.group(2)
+                try:
+                    ip_norm = str(ipaddress.ip_address(host))
+                    if p and 1 <= int(p) <= 65535:
+                        direct_pairs.append((ip_norm, int(p)))
+                    else:
+                        v6_ips.append(ip_norm)
+                    continue
+                except ValueError:
+                    pass
+        if ":" in s and s.count(":") == 1:
             host, p = s.rsplit(":", 1)
             if p.isdigit() and 1 <= int(p) <= 65535:
                 direct_pairs.append((host, int(p)))
                 continue
         try:
-            ipaddress.ip_network(s, strict=False)
-            ips_or_cidrs.append(s)
+            net = ipaddress.ip_network(s, strict=False)
+            if net.version == 6:
+                if net.num_addresses == 1:
+                    v6_ips.append(str(net.network_address))
+                elif net.num_addresses <= 4096:
+                    v6_ips.extend(str(h) for h in net.hosts())
+                else:
+                    print(f"[!] IPv6 网段过大已跳过: {s}", flush=True)
+            else:
+                v4_nets.append(s)
         except ValueError:
             print(f"[!] 忽略无效目标: {s}", flush=True)
-    return ips_or_cidrs, direct_pairs
+    return v4_nets, list(dict.fromkeys(v6_ips)), list(dict.fromkeys(direct_pairs))
 
 
 def run_masscan(targets, ports: str, rate: int, wait_sec: int = 2):
@@ -250,9 +276,51 @@ async def verify_all(pairs, concurrency: int, timeout: float, out_path: Path):
     return sorted(valid, key=lambda x: x["latency_ms"])
 
 
+async def tcp_probe_v6(ip: str, port: int, timeout: float, sem: asyncio.Semaphore):
+    async with sem:
+        writer = None
+        try:
+            _, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout=timeout)
+            return (ip, port)
+        except Exception:
+            return None
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+
+
+async def scan_v6_ports(v6_ips, ports_str: str, conc: int = 400, timeout: float = 0.8):
+    ports = []
+    for part in ports_str.split(","):
+        part = part.strip()
+        if "-" in part:
+            a, b = part.split("-", 1)
+            if a.strip().isdigit() and b.strip().isdigit():
+                ports.extend(range(int(a.strip()), int(b.strip()) + 1))
+        elif part.isdigit():
+            ports.append(int(part))
+    sem = asyncio.Semaphore(conc)
+    tasks = [asyncio.create_task(tcp_probe_v6(ip, p, timeout, sem)) for ip in v6_ips for p in ports]
+    found = []
+    done = 0
+    total = len(tasks)
+    for coro in asyncio.as_completed(tasks):
+        res = await coro
+        done += 1
+        if res:
+            found.append(res)
+        if done % max(1, min(1000, total // 10 or 1)) == 0 or done == total:
+            pct = int(done * 100 / total)
+            print(f"PROGRESS:1:{pct}:IPv6 端口扫描 {done}/{total} (开放 {len(found)})", flush=True)
+    return found
+
+
 def main():
     parser = argparse.ArgumentParser(description="批量 IP 全端口 (1-65535) ProxyIP 扫描与验证工具 (参考 CheckProxyIP)")
-    parser.add_argument("targets", nargs="*", help="目标 IP / CIDR / IP:Port（支持多个）")
+    parser.add_argument("targets", nargs="*", help="目标 IP / CIDR / IP:Port（支持多个，含 IPv6）")
     parser.add_argument("-f", "--file", help="从文件读取目标列表（每行一个 IP / CIDR / IP:Port）")
     parser.add_argument("-p", "--ports", default="1-65535", help="扫描端口范围，默认 1-65535")
     parser.add_argument("-r", "--rate", type=int, default=10000, help="masscan 发包速率 (pps)，默认 10000")
@@ -274,25 +342,36 @@ def main():
     out_path.parent.mkdir(parents=True, exist_ok=True)
     save_results(out_path, [])
 
-    ips_or_cidrs, direct_pairs = expand_targets(raw_items)
+    v4_nets, v6_ips, direct_pairs = expand_targets(raw_items)
     open_pairs = list(direct_pairs)
 
     t_start = time.monotonic()
     small_ports = parse_ports_list(args.ports)
-    if ips_or_cidrs:
-        if small_ports is not None and len(ips_or_cidrs) <= 64:
-            # Small explicit port list: skip masscan wait and probe directly
-            for net_str in ips_or_cidrs:
+    if v4_nets:
+        if small_ports is not None and len(v4_nets) <= 64:
+            for net_str in v4_nets:
                 net = ipaddress.ip_network(net_str, strict=False)
                 if net.num_addresses <= 256:
                     for ip_obj in net.hosts() if net.num_addresses > 2 else [net.network_address]:
                         for pt in small_ports:
                             open_pairs.append((str(ip_obj), pt))
-            print(f"[*] 少端口模式: 跳过 masscan，直接并发检测 {len(open_pairs)} 个目标...", flush=True)
+            print(f"[*] 少端口模式(IPv4): 跳过 masscan，直接并发检测 {len(open_pairs)} 个目标...", flush=True)
         else:
-            scanned = run_masscan(ips_or_cidrs, args.ports, args.rate)
-            print(f"[*] Stage 1 完成: 共发现 {len(scanned)} 个开放端口", flush=True)
+            scanned = run_masscan(v4_nets, args.ports, args.rate)
+            print(f"[*] Stage 1 (IPv4) 完成: 共发现 {len(scanned)} 个开放端口", flush=True)
             open_pairs.extend(scanned)
+
+    if v6_ips:
+        if small_ports is not None:
+            for ip in v6_ips:
+                for pt in small_ports:
+                    open_pairs.append((ip, pt))
+            print(f"[*] 少端口模式(IPv6): 直接并发检测 {len(v6_ips)*len(small_ports)} 个目标...", flush=True)
+        else:
+            print(f"[*] Stage 1 (IPv6): 异步扫描 {len(v6_ips)} 个 IPv6 地址端口 {args.ports}...", flush=True)
+            v6_open = asyncio.run(scan_v6_ports(v6_ips, args.ports))
+            print(f"[*] Stage 1 (IPv6) 完成: 共发现 {len(v6_open)} 个开放端口", flush=True)
+            open_pairs.extend(v6_open)
 
     open_pairs = list(dict.fromkeys(open_pairs))
     if not open_pairs:

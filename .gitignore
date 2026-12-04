@@ -3,3 +3,7 @@ __pycache__/
 *.pyc
 *.log
 *.tmp
+build/
+dist/
+*.spec
+
