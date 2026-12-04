@@ -26,8 +26,8 @@ PROBE_REQ = (
 ).encode("utf-8")
 
 SPEED_ENDPOINTS = [
-    ("speed.cloudflare.com", "/__down?bytes=5000000"),
-    ("download.parallels.com", "/desktop/v19/19.4.1-54985/ParallelsDesktop-19.4.1-54985.dmg"),
+    ("speed.cloudflare.com", "/__down?bytes=50000000", ""),
+    ("download.parallels.com", "/desktop/v19/19.4.1-54985/ParallelsDesktop-19.4.1-54985.dmg", "Range: bytes=0-52428799\r\n"),
 ]
 
 STATE = {
@@ -232,18 +232,18 @@ async def check_proxy(ip: str, port: int, timeout: float, ssl_ctx: ssl.SSLContex
                     pass
 
 
-async def speed_test_one(ip: str, port: int, max_sec: float = 4.0):
+async def speed_test_one(ip: str, port: int, max_sec: float = 10.0):
     ssl_ctx = ssl.create_default_context()
     ssl_ctx.check_hostname = False
     ssl_ctx.verify_mode = ssl.CERT_NONE
-    for host, path in SPEED_ENDPOINTS:
+    for host, path, extra_hdr in SPEED_ENDPOINTS:
         writer = None
         try:
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(ip, port, ssl=ssl_ctx, server_hostname=host),
                 timeout=5.0,
             )
-            req = f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n".encode("utf-8")
+            req = f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0\r\n{extra_hdr}Accept-Encoding: identity\r\nConnection: close\r\n\r\n".encode("utf-8")
             writer.write(req)
             await asyncio.wait_for(writer.drain(), timeout=5.0)
 
@@ -256,7 +256,7 @@ async def speed_test_one(ip: str, port: int, max_sec: float = 4.0):
                 elapsed = time.monotonic() - t_start
                 if elapsed >= max_sec:
                     break
-                chunk = await asyncio.wait_for(reader.read(65536), timeout=3.0)
+                chunk = await asyncio.wait_for(reader.read(65536), timeout=4.0)
                 if not chunk:
                     break
                 if not header_done:
@@ -265,7 +265,7 @@ async def speed_test_one(ip: str, port: int, max_sec: float = 4.0):
                     if sep >= 0:
                         header_done = True
                         hdr = bytes(buf[:sep]).decode("latin-1", errors="replace")
-                        if not re.match(r"HTTP/\d\.\d\s+200", hdr):
+                        if not re.match(r"HTTP/\d\.\d\s+(?:200|206)", hdr):
                             failed_status = True
                             break
                         total_bytes += len(buf) - (sep + 4)
