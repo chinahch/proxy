@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+import argparse
+import asyncio
+import ipaddress
+import json
+import os
+import re
+import shutil
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+PROBE_HOST = "ipv4.090227.xyz"
+PROBE_REQ = (
+    f"GET / HTTP/1.1\r\n"
+    f"Host: {PROBE_HOST}\r\n"
+    f"Accept: application/json, text/plain, */*\r\n"
+    f"Accept-Language: en-US,en;q=0.9\r\n"
+    f"User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    f"(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36\r\n"
+    f"Accept-Encoding: identity\r\n"
+    f"Connection: close\r\n\r\n"
+).encode("utf-8")
+
+
+def decode_chunked(body: bytes) -> bytes:
+    out = bytearray()
+    pos = 0
+    while pos < len(body):
+        line_end = body.find(b"\r\n", pos)
+        if line_end < 0:
+            break
+        size_hex = body[pos:line_end].split(b";", 1)[0].strip()
+        if not size_hex:
+            break
+        size = int(size_hex, 16)
+        if size == 0:
+            break
+        start = line_end + 2
+        end = start + size
+        out.extend(body[start:end])
+        pos = end + 2
+    return bytes(out)
+
+
+def pick_exit_ip(payload: dict) -> str:
+    for key in ("ip", "IP", "clientIp", "client_ip", "address", "origin"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+async def check_one(ip: str, port: int, timeout: float, ssl_ctx: ssl.SSLContext, sem: asyncio.Semaphore):
+    async with sem:
+        t0 = time.monotonic()
+        writer = None
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(ip, port, ssl=ssl_ctx, server_hostname=PROBE_HOST),
+                timeout=timeout,
+            )
+            t_tls = int((time.monotonic() - t0) * 1000)
+
+            writer.write(PROBE_REQ)
+            await asyncio.wait_for(writer.drain(), timeout=timeout)
+
+            raw = bytearray()
+            while len(raw) < 16384:
+                chunk = await asyncio.wait_for(reader.read(4096), timeout=timeout)
+                if not chunk:
+                    break
+                raw.extend(chunk)
+            total_ms = int((time.monotonic() - t0) * 1000)
+
+            sep = raw.find(b"\r\n\r\n")
+            if sep < 0:
+                return None
+            header_text = raw[:sep].decode("latin-1", errors="replace")
+            body_bytes = bytes(raw[sep + 4:])
+
+            m = re.match(r"HTTP/\d\.\d\s+(\d{3})", header_text)
+            status = int(m.group(1)) if m else 0
+            if status != 200:
+                return None
+
+            if re.search(r"(?im)^transfer-encoding:\s*chunked\b", header_text):
+                body_bytes = decode_chunked(body_bytes)
+
+            payload = json.loads(body_bytes.decode("utf-8", errors="replace"))
+            exit_ip = pick_exit_ip(payload)
+            if not exit_ip:
+                return None
+
+            return {
+                "target": f"{ip}:{port}",
+                "ip": ip,
+                "port": port,
+                "latency_ms": total_ms,
+                "tls_ms": t_tls,
+                "exit_ip": exit_ip,
+                "colo": payload.get("colo") or payload.get("country") or payload.get("region") or "",
+                "asn": payload.get("asn") or payload.get("asOrganization") or "",
+                "raw": payload,
+            }
+        except Exception:
+            return None
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+
+
+def expand_targets(items):
+    ips_or_cidrs = []
+    direct_pairs = []
+    for raw in items:
+        s = raw.strip().split("#")[0].strip()
+        if not s:
+            continue
+        if ":" in s and not s.startswith("[") and s.count(":") == 1:
+            host, p = s.rsplit(":", 1)
+            if p.isdigit() and 1 <= int(p) <= 65535:
+                direct_pairs.append((host, int(p)))
+                continue
+        try:
+            ipaddress.ip_network(s, strict=False)
+            ips_or_cidrs.append(s)
+        except ValueError:
+            print(f"[!] 忽略无效目标: {s}", flush=True)
+    return ips_or_cidrs, direct_pairs
+
+
+def run_masscan(targets, ports: str, rate: int):
+    if not shutil.which("masscan"):
+        raise RuntimeError("masscan 未安装，请先执行 apt-get install -y masscan")
+
+    with tempfile.NamedTemporaryFile("w", delete=False, suffix=".txt") as tf:
+        for t in targets:
+            tf.write(t + "\n")
+        target_file = tf.name
+
+    out_file = target_file + ".out"
+    try:
+        cmd = [
+            "masscan",
+            "-iL", target_file,
+            "-p", ports,
+            "--rate", str(rate),
+            "--wait", "3",
+            "-oL", out_file,
+        ]
+        print(f"[*] Stage 1: masscan 全端口扫描 ({len(targets)} 个目标, 端口 {ports}, 速率 {rate} pps)...", flush=True)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        for line in proc.stdout:
+            line = line.strip()
+            if line and ("rate:" in line or "found=" in line):
+                print(f"    {line}", flush=True)
+        rc = proc.wait()
+        if rc != 0:
+            raise RuntimeError(f"masscan 退出码 {rc}")
+
+        pairs = []
+        if os.path.exists(out_file):
+            with open(out_file, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    # open tcp <port> <ip> <timestamp>
+                    parts = line.strip().split()
+                    if len(parts) >= 4 and parts[0] == "open" and parts[1] == "tcp":
+                        pairs.append((parts[3], int(parts[2])))
+        return list(dict.fromkeys(pairs))
+    finally:
+        for p in (target_file, out_file):
+            if os.path.exists(p):
+                os.remove(p)
+
+
+async def verify_all(pairs, concurrency: int, timeout: float):
+    ssl_ctx = ssl.create_default_context()
+    ssl_ctx.check_hostname = False
+    ssl_ctx.verify_mode = ssl.CERT_NONE
+
+    sem = asyncio.Semaphore(concurrency)
+    tasks = [asyncio.create_task(check_one(ip, port, timeout, ssl_ctx, sem)) for ip, port in pairs]
+
+    valid = []
+    done = 0
+    total = len(tasks)
+    for coro in asyncio.as_completed(tasks):
+        res = await coro
+        done += 1
+        if res:
+            valid.append(res)
+            print(
+                f"[+] VALID {res['target']:<22} {res['latency_ms']:>4}ms  exit={res['exit_ip']}  {res['colo']} {res['asn']}",
+                flush=True,
+            )
+        elif done % 200 == 0 or done == total:
+            print(f"[*] 验证进度: {done}/{total} (已命中 {len(valid)})", flush=True)
+    return sorted(valid, key=lambda x: x["latency_ms"])
+
+
+def main():
+    parser = argparse.ArgumentParser(description="批量 IP 全端口 (1-65535) ProxyIP 扫描与验证工具 (参考 CheckProxyIP)")
+    parser.add_argument("targets", nargs="*", help="目标 IP / CIDR / IP:Port（支持多个）")
+    parser.add_argument("-f", "--file", help="从文件读取目标列表（每行一个 IP / CIDR / IP:Port）")
+    parser.add_argument("-p", "--ports", default="1-65535", help="扫描端口范围，默认 1-65535")
+    parser.add_argument("-r", "--rate", type=int, default=10000, help="masscan 发包速率 (pps)，默认 10000")
+    parser.add_argument("-c", "--concurrency", type=int, default=150, help="ProxyIP TLS/HTTP 验证并发数，默认 150")
+    parser.add_argument("-t", "--timeout", type=float, default=4.0, help="单端口验证超时时间(秒)，默认 4.0")
+    parser.add_argument("-o", "--output", default="/opt/proxyip-scanner/results/latest_valid.txt", help="输出有效 IP:Port 文件路径")
+    args = parser.parse_args()
+
+    raw_items = list(args.targets)
+    if args.file:
+        with open(args.file, "r", encoding="utf-8", errors="ignore") as f:
+            raw_items.extend(f.read().splitlines())
+
+    if not raw_items:
+        parser.print_help()
+        sys.exit(1)
+
+    ips_or_cidrs, direct_pairs = expand_targets(raw_items)
+    open_pairs = list(direct_pairs)
+
+    t_start = time.monotonic()
+    if ips_or_cidrs:
+        scanned = run_masscan(ips_or_cidrs, args.ports, args.rate)
+        print(f"[*] Stage 1 完成: 共发现 {len(scanned)} 个开放端口", flush=True)
+        open_pairs.extend(scanned)
+
+    open_pairs = list(dict.fromkeys(open_pairs))
+    if not open_pairs:
+        print("[-] 未发现任何开放端口，扫描结束。", flush=True)
+        sys.exit(0)
+
+    print(f"[*] Stage 2: 开始校验 {len(open_pairs)} 个开放端口 (探针 {PROBE_HOST}, 并发 {args.concurrency})...", flush=True)
+    valid = asyncio.run(verify_all(open_pairs, args.concurrency, args.timeout))
+
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        for item in valid:
+            f.write(item["target"] + "\n")
+
+    detail_path = out_path.with_suffix(".json")
+    with open(detail_path, "w", encoding="utf-8") as f:
+        json.dump(valid, f, ensure_ascii=False, indent=2)
+
+    elapsed = time.monotonic() - t_start
+    print(f"\n[✓] 扫描完成！耗时 {elapsed:.1f}s | 开放端口 {len(open_pairs)} | 有效 ProxyIP {len(valid)}", flush=True)
+    print(f"[✓] 结果文件: {out_path}", flush=True)
+    print(f"[✓] 详情 JSON: {detail_path}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
