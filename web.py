@@ -14,6 +14,10 @@ STATE = {
     "log_offset": 0,
     "progress": 0,
     "stage": "空闲",
+    "targets": "",
+    "ports": "1-65535",
+    "rate": 10000,
+    "concurrency": 150,
     "proc": None,
     "lock": threading.Lock(),
     "out_file": "/opt/proxyip-scanner/results/latest_valid.txt",
@@ -109,6 +113,20 @@ let lastResults = [];
 let lastResultsSig = '';
 let logCursor = 0;
 let timer = null;
+let hydrated = false;
+
+(function restoreLocal(){
+  try{
+    const t = localStorage.getItem('pip_targets');
+    const p = localStorage.getItem('pip_ports');
+    const r = localStorage.getItem('pip_rate');
+    const c = localStorage.getItem('pip_conc');
+    if(t) document.getElementById('targets').value = t;
+    if(p) document.getElementById('ports').value = p;
+    if(r) document.getElementById('rate').value = r;
+    if(c) document.getElementById('conc').value = c;
+  }catch(e){}
+})();
 
 function toast(msg){
   const el = document.getElementById('toast');
@@ -128,14 +146,20 @@ document.getElementById('targets').addEventListener('keydown', e=>{
 async function startScan(){
   const targets = document.getElementById('targets').value.trim();
   if(!targets) return toast('请先输入目标 IP 或 CIDR');
+  const ports = document.getElementById('ports').value.trim() || '1-65535';
+  const rate = Number(document.getElementById('rate').value)||10000;
+  const conc = Number(document.getElementById('conc').value)||150;
+  try{
+    localStorage.setItem('pip_targets', targets);
+    localStorage.setItem('pip_ports', ports);
+    localStorage.setItem('pip_rate', String(rate));
+    localStorage.setItem('pip_conc', String(conc));
+  }catch(e){}
   document.getElementById('logs').textContent = '';
   logCursor = 0;
   lastResultsSig = '';
   const res = await fetch('/api/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
-    targets,
-    ports: document.getElementById('ports').value.trim() || '1-65535',
-    rate: Number(document.getElementById('rate').value)||10000,
-    concurrency: Number(document.getElementById('conc').value)||150
+    targets, ports, rate, concurrency: conc
   })});
   const d = await res.json();
   if(!res.ok) return toast(d.error || '启动失败');
@@ -180,6 +204,13 @@ async function poll(){
     document.getElementById('progBar').style.width = (d.progress || 0) + '%';
     document.getElementById('pctTxt').textContent = (d.progress || 0) + '%';
     document.getElementById('stageTxt').textContent = d.stage || (d.running ? '运行中' : '空闲');
+    if(!hydrated){
+      hydrated = true;
+      if(d.targets && !document.getElementById('targets').value) document.getElementById('targets').value = d.targets;
+      if(d.ports) document.getElementById('ports').value = d.ports;
+      if(d.rate) document.getElementById('rate').value = d.rate;
+      if(d.concurrency) document.getElementById('conc').value = d.concurrency;
+    }
     nextMs = d.running ? 450 : 2500;
 
     if(d.logs && d.logs.length){
@@ -311,6 +342,10 @@ class Handler(BaseHTTPRequestHandler):
                     "running": STATE["running"],
                     "progress": STATE["progress"],
                     "stage": STATE["stage"],
+                    "targets": STATE["targets"],
+                    "ports": STATE["ports"],
+                    "rate": STATE["rate"],
+                    "concurrency": STATE["concurrency"],
                     "logs": delta,
                     "next_since": total_len,
                     "results": results,
@@ -334,6 +369,10 @@ class Handler(BaseHTTPRequestHandler):
                 STATE["log_offset"] = 0
                 STATE["progress"] = 2
                 STATE["stage"] = "准备扫描..."
+                STATE["targets"] = targets
+                STATE["ports"] = str(data.get("ports", "1-65535"))
+                STATE["rate"] = int(data.get("rate", 10000))
+                STATE["concurrency"] = int(data.get("concurrency", 150))
                 detail = Path(STATE["out_file"]).with_suffix(".json")
                 if detail.exists():
                     detail.unlink()
