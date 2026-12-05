@@ -156,11 +156,6 @@ def expand_targets(items):
                     continue
                 except ValueError:
                     pass
-        if ":" in s and s.count(":") == 1:
-            host, p = s.rsplit(":", 1)
-            if p.isdigit() and 1 <= int(p) <= 65535:
-                direct_pairs.append((host, int(p)))
-                continue
         try:
             net = ipaddress.ip_network(s, strict=False)
             if net.version == 6:
@@ -172,8 +167,21 @@ def expand_targets(items):
                     print(f"[!] IPv6 网段过大已跳过: {s}", flush=True)
             else:
                 v4_nets.append(s)
+            continue
         except ValueError:
-            print(f"[!] 忽略无效目标: {s}", flush=True)
+            pass
+        if ":" in s:
+            host, p = s.rsplit(":", 1)
+            if p.isdigit() and 1 <= int(p) <= 65535:
+                try:
+                    ip_norm = str(ipaddress.ip_address(host))
+                    direct_pairs.append((ip_norm, int(p)))
+                    continue
+                except ValueError:
+                    if s.count(":") == 1 and host:
+                        direct_pairs.append((host, int(p)))
+                        continue
+        print(f"[!] 忽略无效目标: {s}", flush=True)
     return v4_nets, list(dict.fromkeys(v6_ips)), list(dict.fromkeys(direct_pairs))
 
 

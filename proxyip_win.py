@@ -143,13 +143,7 @@ def expand_targets(text: str):
                     continue
                 except ValueError:
                     pass
-        # IPv4:port
-        if ":" in s and s.count(":") == 1:
-            host, p = s.rsplit(":", 1)
-            if p.isdigit() and 1 <= int(p) <= 65535:
-                direct_pairs.append((host, int(p)))
-                continue
-        # Bare IPv4 / IPv6 / CIDR
+        # Bare IPv4 / IPv6 / CIDR (check before unbracketed IPv6:port so valid IPv6 addresses aren't split)
         try:
             net = ipaddress.ip_network(s, strict=False)
             if net.num_addresses == 1:
@@ -159,8 +153,22 @@ def expand_targets(text: str):
                     ips.append(str(h))
             else:
                 log(f"[!] 网段过大 ({net.num_addresses} 个地址)，已跳过避免内存溢出: {s}")
+            continue
         except ValueError:
-            log(f"[!] 忽略无效目标: {s}")
+            pass
+        # IPv4:port or unbracketed IPv6:port (e.g. 2606:4700:4407:4cf6:3e2a:23ed:2832:1bec:443)
+        if ":" in s:
+            host, p = s.rsplit(":", 1)
+            if p.isdigit() and 1 <= int(p) <= 65535:
+                try:
+                    ip_norm = str(ipaddress.ip_address(host))
+                    direct_pairs.append((ip_norm, int(p)))
+                    continue
+                except ValueError:
+                    if s.count(":") == 1 and host:
+                        direct_pairs.append((host, int(p)))
+                        continue
+        log(f"[!] 忽略无效目标: {s}")
     return list(dict.fromkeys(ips)), list(dict.fromkeys(direct_pairs))
 
 
