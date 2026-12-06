@@ -395,7 +395,7 @@ HTML = r"""<!doctype html>
   </div>
 
   <div class="card">
-    <label><span>集群汇总有效 ProxyIP (<b id="hitCount">0</b>) — 已自动去重并按延迟排序</span><span style="font-size:12px">点击任意行可复制 IP:Port</span></label>
+    <label><span>集群汇总有效 ProxyIP (<b id="hitCount">0</b>) — 已自动去重并按延迟排序</span><span style="font-size:12px">点击单元格可复制对应内容</span></label>
     <table>
       <thead><tr><th>IP:Port</th><th>TCPing 延迟</th><th>代理耗时</th><th>出口 IP</th><th>地区 / ASN</th><th>来源节点</th></tr></thead>
       <tbody id="tbody"></tbody>
@@ -578,8 +578,22 @@ async function poll(){
       for(const r of results){
         const tr = document.createElement('tr');
         tr.className = 'copyable';
-        tr.onclick = ()=>copyText(r.target, '已复制 ' + r.target);
-        tr.innerHTML = `<td><b>${esc(r.target)}</b></td><td>${r.tcp_ms != null ? r.tcp_ms + ' ms' : '-'}</td><td>${r.latency_ms} ms</td><td>${esc(r.exit_ip)}</td><td>${esc((r.colo||'') + ' ' + (r.asn||''))}</td><td>${esc(r.node||'')}</td>`;
+        const region = ((r.colo||'') + ' ' + (r.asn||'')).trim();
+        const tcpStr = r.tcp_ms != null ? r.tcp_ms + ' ms' : '-';
+        const cells = [
+          {html: `<b>${esc(r.target)}</b>`, val: r.target},
+          {html: tcpStr, val: r.target},
+          {html: `${r.latency_ms} ms`, val: r.target},
+          {html: esc(r.exit_ip), val: r.exit_ip},
+          {html: esc(region), val: region},
+          {html: esc(r.node||''), val: r.node||''},
+        ];
+        for(const c of cells){
+          const td = document.createElement('td');
+          td.innerHTML = c.html;
+          td.onclick = ()=>{ if(c.val) copyText(c.val, '已复制 ' + c.val); };
+          tr.appendChild(td);
+        }
         tb.appendChild(tr);
       }
     }
