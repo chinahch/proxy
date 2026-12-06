@@ -38,6 +38,7 @@ AGENTS = {}  # id -> dict
 STATE = {
     "running": False,
     "task_id": "",
+    "started_at": 0.0,
     "assigned_ids": set(),
     "progress": 0,
     "stage": "空闲",
@@ -224,9 +225,11 @@ def recompute_cluster_progress_locked():
     prog_sum = 0
     for ag in assigned:
         online = (now - ag["last_seen"]) <= ONLINE_TTL
-        if ag["running"] and online:
+        has_pending_start = any(c.get("type") == "start" and c.get("task_id") == STATE["task_id"] for c in ag.get("pending_cmds") or [])
+        just_started = (now - STATE.get("started_at", 0.0)) < 6.0 and ag.get("task_id") != STATE["task_id"]
+        if online and (ag["running"] or has_pending_start or just_started):
             still_running = True
-        prog_sum += ag["progress"]
+        prog_sum += ag["progress"] if ag.get("task_id") == STATE["task_id"] else 0
         if ag.get("task_id") == STATE["task_id"]:
             for item in ag.get("results") or []:
                 t = item.get("target")
@@ -650,8 +653,10 @@ echo "    - 服务状态: systemctl status proxyip-agent.service"
                 total_len = base + len(STATE["logs"])
                 rel = max(0, since - base)
                 delta = STATE["logs"][rel:] if rel < len(STATE["logs"]) else []
+                now = time.time()
+                any_busy = any(ag["running"] and (now - ag["last_seen"]) <= ONLINE_TTL for ag in AGENTS.values())
                 return self.send_json(200, {
-                    "running": STATE["running"],
+                    "running": STATE["running"] or any_busy,
                     "progress": STATE["progress"],
                     "stage": STATE["stage"],
                     "logs": delta,
@@ -765,6 +770,7 @@ echo "    - 服务状态: systemctl status proxyip-agent.service"
                 task_id = uuid.uuid4().hex[:10]
                 STATE["running"] = True
                 STATE["task_id"] = task_id
+                STATE["started_at"] = time.time()
                 STATE["stop_flag"] = False
                 STATE["progress"] = 2
                 STATE["stage"] = f"已下发任务至 {len(assignments)} 个 Agent..."
@@ -790,10 +796,10 @@ echo "    - 服务状态: systemctl status proxyip-agent.service"
         if parsed.path == "/api/stop":
             with STATE["lock"]:
                 STATE["stop_flag"] = True
-                for aid in STATE["assigned_ids"]:
-                    ag = AGENTS.get(aid)
-                    if ag and ag["running"]:
-                        ag["pending_cmds"].append({"type": "stop", "task_id": STATE["task_id"]})
+                for ag in AGENTS.values():
+                    ag["pending_cmds"] = [c for c in ag["pending_cmds"] if c.get("type") != "start"]
+                    if ag["running"]:
+                        ag["pending_cmds"].append({"type": "stop", "task_id": ag.get("task_id", "")})
             append_log("[!] 已向所有运行中的 Agent 发送停止指令")
             return self.send_json(200, {"ok": True})
 

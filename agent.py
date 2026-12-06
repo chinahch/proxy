@@ -2,6 +2,7 @@
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -116,7 +117,7 @@ def run_scan_job(task_id: str, targets: str, ports: str, rate: int, concurrency:
             "-c", str(max(10, min(int(concurrency), 500))),
             "-o", str(OUT_FILE),
         ]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True)
         with STATE["lock"]:
             STATE["proc"] = proc
         for line in proc.stdout:
@@ -254,7 +255,10 @@ def main():
                 elif ctype == "stop":
                     with STATE["lock"]:
                         if STATE["proc"]:
-                            STATE["proc"].terminate()
+                            try:
+                                os.killpg(STATE["proc"].pid, signal.SIGTERM)
+                            except Exception:
+                                STATE["proc"].terminate()
                             STATE["stage"] = "已停止"
                             STATE["logs"].append("[!] 收到主控停止指令")
                 elif ctype == "update":
