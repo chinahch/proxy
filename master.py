@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlparse
 
 CODE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path("/opt/proxyip-scanner") if Path("/opt/proxyip-scanner").exists() else CODE_DIR
+RESULTS_DIR = Path(os.environ.get("PROXYIP_RESULTS_DIR", "/root/扫描结果" if Path("/root").exists() else str(DATA_DIR / "results")))
 CLUSTER_FILE = Path(os.environ.get("PROXYIP_CLUSTER_FILE", str(DATA_DIR / "cluster.json")))
 MASTER_PORT = int(os.environ.get("PROXYIP_MASTER_PORT", "8900"))
 ONLINE_TTL = 10.0
@@ -41,6 +42,8 @@ AGENTS = {}  # id -> dict
 STATE = {
     "running": False,
     "task_id": "",
+    "task_name": "",
+    "saved_path": "",
     "started_at": 0.0,
     "assigned_ids": set(),
     "progress": 0,
@@ -218,6 +221,27 @@ def serialize_agents_locked():
     return out
 
 
+def sanitize_batch_name(name: str) -> str:
+    cleaned = "".join(c for c in (name or "").strip() if c not in '/\\:*?"<>|\r\n\t')
+    return cleaned.strip(". ") or time.strftime("scan_%Y%m%d_%H%M%S")
+
+
+def save_cluster_results_locked():
+    name = STATE.get("task_name")
+    if not name:
+        return
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    txt_path = RESULTS_DIR / f"{name}.txt"
+    json_path = RESULTS_DIR / f"{name}.json"
+    tmp_txt = RESULTS_DIR / f".{name}.txt.tmp"
+    tmp_json = RESULTS_DIR / f".{name}.json.tmp"
+    tmp_txt.write_text("\n".join(r["target"] for r in STATE["results"]) + ("\n" if STATE["results"] else ""), encoding="utf-8")
+    tmp_json.write_text(json.dumps(STATE["results"], ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp_txt, txt_path)
+    os.replace(tmp_json, json_path)
+    STATE["saved_path"] = str(txt_path)
+
+
 def recompute_cluster_progress_locked():
     if not STATE["running"] or not STATE["assigned_ids"]:
         return
@@ -251,6 +275,8 @@ def recompute_cluster_progress_locked():
         merged.values(),
         key=lambda x: (x.get("tcp_ms") if x.get("tcp_ms") is not None else x.get("latency_ms", 999999), x.get("latency_ms", 999999)),
     )
+    if STATE["results"]:
+        save_cluster_results_locked()
     avg_prog = int(prog_sum / max(1, len(assigned)))
     if still_running:
         active_cnt = sum(1 for ag in assigned if ag["running"] and (now - ag["last_seen"]) <= ONLINE_TTL)
@@ -258,11 +284,12 @@ def recompute_cluster_progress_locked():
         STATE["stage"] = f"集群扫描中：{active_cnt}/{len(assigned)} 个 Agent 运行中 · 已汇总命中 {len(STATE['results'])} 个"
     else:
         STATE["running"] = False
+        save_cluster_results_locked()
         if STATE["stop_flag"]:
-            STATE["stage"] = "已停止"
+            STATE["stage"] = f"已停止 · 已保存至 {STATE.get('saved_path', '')}"
         else:
             STATE["progress"] = 100
-            STATE["stage"] = f"集群扫描完成 · 共命中 {len(STATE['results'])} 个有效 ProxyIP"
+            STATE["stage"] = f"集群扫描完成 · 共命中 {len(STATE['results'])} 个 · 已保存至 {STATE.get('saved_path', '')}"
 
 
 HTML = r"""<!doctype html>
@@ -283,7 +310,7 @@ HTML = r"""<!doctype html>
   textarea,input{width:100%;background:#090e1a;color:#f8fafc;border:1px solid var(--bd);border-radius:8px;padding:9px 12px;font-family:ui-monospace,Consolas,monospace;font-size:13px;outline:none;transition:border-color .15s}
   textarea:focus,input:focus{border-color:var(--pri)}
   textarea{min-height:104px;resize:vertical}
-  .row{display:grid;grid-template-columns:1.3fr 1fr 1fr;gap:12px;margin-top:12px}
+  .row{display:grid;grid-template-columns:1.1fr 1.2fr 1fr 1fr;gap:12px;margin-top:12px}
   .cmd-box{display:flex;gap:10px;align-items:center;margin-bottom:12px;background:#090e1a;border:1px solid var(--bd);border-radius:8px;padding:8px 12px}
   .cmd-box code{flex:1;font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#7dd3fc;word-break:break-all}
   @media(max-width:800px){.row{grid-template-columns:1fr}}
@@ -352,6 +379,7 @@ HTML = r"""<!doctype html>
     </label>
     <textarea id="targets" placeholder="例如:&#10;104.21.0.0/22&#10;2606:4700:4407:4cf6:3e2a:23ed:2832:1bec:443"></textarea>
     <div class="row">
+      <div><label>批次备注名称 (保存到 /root/扫描结果)</label><input id="batchName" placeholder="例如: LAX"></div>
       <div><label>端口范围</label><input id="ports" value="1-65535"></div>
       <div><label>单节点 masscan 速率 (pps)</label><input id="rate" type="number" value="10000"></div>
       <div><label>单节点 TLS/HTTP 并发</label><input id="conc" type="number" value="150"></div>
@@ -476,6 +504,7 @@ async function startCluster(){
   document.getElementById('logs').textContent = '';
   logCursor = 0; lastResultsSig = '';
   const res = await fetch('/api/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+    name: document.getElementById('batchName').value.trim(),
     targets,
     ports: document.getElementById('ports').value.trim() || '1-65535',
     rate: Number(document.getElementById('rate').value)||10000,
@@ -509,9 +538,10 @@ function copyValid(){
 }
 function exportTxt(){
   if(!lastResults.length) return toast('暂无有效结果');
+  const bn = document.getElementById('batchName').value.trim();
   const blob = new Blob([lastResults.map(x=>x.target).join('\n')], {type:'text/plain'});
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob); a.download = 'proxyip_cluster_valid.txt'; a.click();
+  a.href = URL.createObjectURL(blob); a.download = (bn || 'proxyip_cluster_valid') + '.txt'; a.click();
 }
 
 function schedulePoll(ms){ clearTimeout(timer); timer = setTimeout(poll, ms); }
@@ -873,13 +903,16 @@ echo "    - 主控面板: ${{MASTER_URL}}"
                     return self.send_json(400, {"error": "未解析到有效目标"})
 
                 task_id = uuid.uuid4().hex[:10]
+                batch_name = sanitize_batch_name(str(data.get("name", "")))
                 STATE["running"] = True
                 STATE["task_id"] = task_id
+                STATE["task_name"] = batch_name
+                STATE["saved_path"] = str(RESULTS_DIR / f"{batch_name}.txt")
                 STATE["started_at"] = time.time()
                 STATE["stop_flag"] = False
                 STATE["progress"] = 2
                 STATE["stage"] = f"已下发任务至 {len(assignments)} 个 Agent..."
-                STATE["logs"] = [f"[*] 开始集群调度 (task={task_id})：共 {len(assignments)} 个在线空闲 Agent 参与"]
+                STATE["logs"] = [f"[*] 开始集群调度 (task={task_id}, 备注={batch_name})：共 {len(assignments)} 个在线空闲 Agent 参与，结果将保存至 {STATE['saved_path']}"]
                 STATE["log_offset"] = 0
                 STATE["results"] = []
                 STATE["assigned_ids"] = {ag["id"] for ag, _, _ in assignments}
