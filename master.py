@@ -4,6 +4,7 @@ import json
 import os
 import secrets
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -69,7 +70,24 @@ def parse_target_lines(text: str):
     items = []
     for raw in text.splitlines():
         s = raw.strip().split("#")[0].strip()
+        if not s:
+            continue
+        if s.startswith(("http://", "https://")):
+            s = urlparse(s).netloc.strip()
         if s:
+            # Resolve bare domains (no port, not IP/CIDR) so Master can split IPs & detect IPv6
+            if ":" not in s and "/" not in s and "." in s and " " not in s and not s.startswith("."):
+                try:
+                    ipaddress.ip_address(s)
+                except ValueError:
+                    try:
+                        infos = socket.getaddrinfo(s, None, type=socket.SOCK_STREAM)
+                        resolved = list(dict.fromkeys(info[4][0].split("%")[0] for info in infos))
+                        if resolved:
+                            items.extend(resolved)
+                            continue
+                    except Exception:
+                        pass
             items.append(s)
     return list(dict.fromkeys(items))
 

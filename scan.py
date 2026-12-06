@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -203,6 +204,25 @@ def expand_targets(items):
                     if s.count(":") == 1 and host:
                         direct_pairs.append((host, int(p)))
                         continue
+        if "." in s and "/" not in s and " " not in s and not s.startswith("."):
+            try:
+                infos = socket.getaddrinfo(s, None, type=socket.SOCK_STREAM)
+                resolved = list(dict.fromkeys(info[4][0].split("%")[0] for info in infos))
+                if resolved:
+                    for rip in resolved:
+                        try:
+                            ip_obj = ipaddress.ip_address(rip)
+                            if ip_obj.version == 6:
+                                v6_ips.append(str(ip_obj))
+                            else:
+                                v4_nets.append(str(ip_obj))
+                        except ValueError:
+                            pass
+                    print(f"[*] 域名解析 {s} -> {', '.join(resolved)}", flush=True)
+                    continue
+            except Exception as e:
+                print(f"[!] 域名解析失败 {s}: {e}", flush=True)
+                continue
         print(f"[!] 忽略无效目标: {s}", flush=True)
     return v4_nets, list(dict.fromkeys(v6_ips)), list(dict.fromkeys(direct_pairs))
 
