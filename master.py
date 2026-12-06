@@ -605,10 +605,21 @@ MASTER_URL="{master_url}"
 CLUSTER_TOKEN="{CLUSTER_TOKEN}"
 INSTALL_DIR="/opt/proxyip-scanner"
 
-export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq curl masscan python3 >/dev/null
-apt-get install -y -qq libpcap0.8 >/dev/null 2>&1 || apt-get install -y -qq libpcap0.8t64 >/dev/null 2>&1 || apt-get install -y -qq libpcap-dev >/dev/null 2>&1 || true
+if command -v apt-get >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  apt-get install -y -qq curl masscan python3 >/dev/null
+  apt-get install -y -qq libpcap0.8 >/dev/null 2>&1 || apt-get install -y -qq libpcap0.8t64 >/dev/null 2>&1 || apt-get install -y -qq libpcap-dev >/dev/null 2>&1 || true
+elif command -v apk >/dev/null 2>&1; then
+  apk add --no-cache bash curl masscan libpcap python3 >/dev/null
+elif command -v dnf >/dev/null 2>&1; then
+  dnf install -y -q curl masscan libpcap python3 >/dev/null
+elif command -v yum >/dev/null 2>&1; then
+  yum install -y -q curl masscan libpcap python3 >/dev/null
+else
+  echo "未识别的包管理器，请手动安装 curl masscan libpcap python3"
+  exit 1
+fi
 
 mkdir -p "${{INSTALL_DIR}}/results"
 curl -sSL -H "X-Token: ${{CLUSTER_TOKEN}}" "${{MASTER_URL}}/raw/scan.py" -o "${{INSTALL_DIR}}/scan.py"
@@ -616,7 +627,8 @@ curl -sSL -H "X-Token: ${{CLUSTER_TOKEN}}" "${{MASTER_URL}}/raw/agent.py" -o "${
 chmod +x "${{INSTALL_DIR}}/scan.py" "${{INSTALL_DIR}}/agent.py"
 ln -sf "${{INSTALL_DIR}}/scan.py" /usr/local/bin/proxyip-scan
 
-cat >/etc/systemd/system/proxyip-agent.service <<EOF
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  cat >/etc/systemd/system/proxyip-agent.service <<EOF
 [Unit]
 Description=ProxyIP Distributed Scanner Agent
 After=network.target
@@ -634,16 +646,40 @@ RestartSec=3
 [Install]
 WantedBy=multi-user.target
 EOF
+  systemctl daemon-reload
+  systemctl enable --now proxyip-agent.service
+  systemctl restart proxyip-agent.service
+elif command -v rc-service >/dev/null 2>&1; then
+  cat >/etc/init.d/proxyip-agent <<EOF
+#!/sbin/openrc-run
+name="proxyip-agent"
+description="ProxyIP Distributed Scanner Agent"
+command="/usr/bin/python3"
+command_args="-u ${{INSTALL_DIR}}/agent.py"
+command_background=true
+pidfile="/run/proxyip-agent.pid"
+output_log="/var/log/proxyip-agent.log"
+error_log="/var/log/proxyip-agent.log"
 
-systemctl daemon-reload
-systemctl enable --now proxyip-agent.service
-systemctl restart proxyip-agent.service
+start_pre() {{
+  export MASTER_URL="${{MASTER_URL}}"
+  export CLUSTER_TOKEN="${{CLUSTER_TOKEN}}"
+  export NODE_NAME="${{NODE_NAME}}"
+  ulimit -n 65535 2>/dev/null || true
+}}
+EOF
+  chmod +x /etc/init.d/proxyip-agent
+  rc-update add proxyip-agent default >/dev/null 2>&1 || true
+  rc-service proxyip-agent restart
+else
+  pkill -f "${{INSTALL_DIR}}/agent.py" >/dev/null 2>&1 || true
+  MASTER_URL="${{MASTER_URL}}" CLUSTER_TOKEN="${{CLUSTER_TOKEN}}" NODE_NAME="${{NODE_NAME}}" nohup /usr/bin/python3 -u "${{INSTALL_DIR}}/agent.py" >/var/log/proxyip-agent.log 2>&1 &
+fi
 
 echo ""
 echo "[✓] ProxyIP Agent 安装并上线完成！"
 echo "    - 节点名称: ${{NODE_NAME}}"
 echo "    - 主控面板: ${{MASTER_URL}}"
-echo "    - 服务状态: systemctl status proxyip-agent.service"
 """
             body = script.encode("utf-8")
             self.send_response(200)

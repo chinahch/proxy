@@ -193,6 +193,8 @@ def do_update(agent_id: str, local_ip: str, has_v6: bool):
         pass
     if shutil.which("systemctl") and os.path.exists("/etc/systemd/system/proxyip-agent.service"):
         subprocess.Popen(["systemctl", "restart", "proxyip-agent.service"])
+    elif shutil.which("rc-service") and os.path.exists("/etc/init.d/proxyip-agent"):
+        subprocess.Popen(["rc-service", "proxyip-agent", "restart"])
     else:
         os.execv(sys.executable, [sys.executable, str(AGENT_SCRIPT)])
 
@@ -201,13 +203,23 @@ def do_uninstall():
     with STATE["lock"]:
         if STATE["proc"]:
             try:
-                STATE["proc"].terminate()
+                os.killpg(STATE["proc"].pid, signal.SIGTERM)
             except Exception:
-                pass
+                try:
+                    STATE["proc"].terminate()
+                except Exception:
+                    pass
     if shutil.which("systemctl"):
         subprocess.run(["systemctl", "disable", "proxyip-agent.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(["systemctl", "disable", "proxyip-web.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for f in ("/etc/systemd/system/proxyip-agent.service", "/etc/systemd/system/proxyip-web.service", "/usr/local/bin/proxyip-scan"):
+    if shutil.which("rc-update"):
+        subprocess.run(["rc-update", "del", "proxyip-agent", "default"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for f in (
+        "/etc/systemd/system/proxyip-agent.service",
+        "/etc/systemd/system/proxyip-web.service",
+        "/etc/init.d/proxyip-agent",
+        "/usr/local/bin/proxyip-scan",
+    ):
         try:
             os.remove(f)
         except FileNotFoundError:
