@@ -1,13 +1,22 @@
-# ProxyIP 全端口批量扫描器 (1–65535)
+# ProxyIP Agent 集群调度扫描器
 
-基于 `masscan` 高速全端口 SYN 探测 + Python `asyncio` TLS/HTTP 探针（参考 [Breeeezever/CheckProxyIP](https://github.com/Breeeezever/CheckProxyIP) 的 `ipv4.090227.xyz` 校验逻辑），支持对**单个 IP、多 IP、CIDR 网段**进行 `1–65535` 全端口 ProxyIP 扫描与有效性验证，提供 **CLI 命令行** 与 **Web 界面** 两种使用方式。
+基于 `masscan` 高速全端口 SYN 探测（IPv4）+ 高并发 `asyncio` 全连接探测（IPv6）+ `ipv4.090227.xyz` TLS/HTTP 探针，采用 **Master 主控面板 + 反向 Agent 节点** 架构，支持多台服务器（含 NAT / 内网机器）自动平摊任务、实时汇总去重、面板直控更新与卸载。
 
-## 工作原理
+## 核心特性
 
-1. **Stage 1（全端口高速发现）**：调用 `masscan` 扫描目标 `1-65535` 端口，快速筛选出所有开放 TCP 端口。
-2. **Stage 2（ProxyIP 有效性校验）**：并发对开放端口发起 TLS 握手并请求 `ipv4.090227.xyz`，验证 `HTTP 200` 及有效出口 JSON，过滤掉普通开放端口与失效代理，输出有效 `IP:Port`、延迟、出口 IP 与地区/ASN。
+- **反向 Agent 架构（免开入站端口）**：被控节点由 `agent.py` 主动向主控拉取任务并上报心跳，NAT VPS / 内网机器无需开放端口即可接入。
+- **一行命令接入新节点**：主控直接提供 `/join.sh` 与 `/raw/*`，新机器无需配置 GitHub 或手动部署，一条命令自动安装并上线。
+- **智能平摊调度**：
+  - **多 IP / 多目标**：按在线空闲 Agent 数量均匀分发。
+  - **单个大网段（如 `/22`）**：自动拆分为多个小网段（如 `/24`）平摊给所有节点。
+  - **少量 IP 扫全端口**：自动把 `1-65535` 端口拆段分摊给多台节点同时扫描。
+  - **IPv6 能力感知**：自动识别支持 IPv6 的节点并优先分摊 IPv6 任务。
+- **面板直控节点**：支持在 Web 面板直接对在线 Agent 执行 **禁用/启用**、**一键更新**、**一键远程卸载**。
+- **全格式目标支持**：支持 IPv4、IPv4 CIDR、IPv6、IPv6 CIDR、`IPv4:Port`、`[IPv6]:Port` 以及无括号完整 `IPv6:Port`（如 `2606:4700:4407:4cf6:3e2a:23ed:2832:1bec:443`）。
 
-## 一键部署（Debian / Ubuntu）
+---
+
+## 一键部署主控面板（Debian / Ubuntu）
 
 ```bash
 git clone https://github.com/chinahch/proxy.git
@@ -16,36 +25,33 @@ sudo bash install.sh
 ```
 
 安装完成后：
-- **Web 界面**：浏览器访问 `http://<服务器IP>:8899`
-- **命令行工具**：`proxyip-scan`（已链接至 `/usr/local/bin/proxyip-scan`）
+- **集群主控面板**：浏览器访问 `http://<主控服务器IP>:8900`（本机已自动作为第一个 Agent 节点上线）
+- **命令行单机工具**：`proxyip-scan --help`
 
-## 使用方法
+---
 
-### 1. 命令行 (`proxyip-scan`)
+## 接入更多检测节点（Worker Agent）
+
+打开主控面板 `http://<主控服务器IP>:8900`，点击右上角 **「复制命令」**，在任意新 Linux VPS（root 下）粘贴执行即可：
 
 ```bash
-# 扫描单个 IP 的全部 65535 端口
-proxyip-scan 1.2.3.4
-
-# 扫描多个 IP 或 CIDR 网段的全部 65535 端口
-proxyip-scan 1.2.3.4 5.6.7.8
-proxyip-scan 1.2.3.0/24
-
-# 从文件批量读取（每行一个 IP / CIDR / IP:Port），自定义速率、并发与超时
-proxyip-scan -f ips.txt -r 20000 -c 200 -t 6 -o valid.txt
+curl -sSL "http://<主控服务器IP>:8900/join.sh?token=<你的集群Token>" | bash
 ```
 
-默认输出文件：
-- `/opt/proxyip-scanner/results/latest_valid.txt`（纯净 `IP:Port` 列表）
-- `/opt/proxyip-scanner/results/latest_valid.json`（含延迟、出口 IP、地区/ASN 详情）
+如需自定义节点名称（例如 `香港节点1`）：
 
-### 2. Web 界面 (`8899` 端口)
+```bash
+curl -sSL "http://<主控服务器IP>:8900/join.sh?token=<你的集群Token>" | bash -s -- 香港节点1
+```
 
-- 支持输入单 IP、多行 IP 列表或 CIDR 网段
-- 可自定义端口范围（默认 `1-65535`）、`masscan` 发包速率（默认 `10000 pps`）和验证并发（默认 `150`）
-- 实时查看扫描日志与有效结果表格，支持一键复制全部 `IP:Port`
+---
 
-## 注意事项
+## 项目结构
 
-- 请根据服务器配置与机房策略合理设置 `--rate`（1 核 VPS 建议 `10000–20000 pps`）。
-- 同一时间请勿在 Web 界面与命令行同时运行多个高并发全端口扫描任务。
+| 文件 | 说明 |
+| --- | --- |
+| `master.py` | 集群主控调度面板（默认端口 `8900`），提供 Web UI、任务拆分、结果汇总与 `/join.sh` 分发 |
+| `agent.py` | 节点守护进程，负责心跳上报、领取扫描任务、远程更新与自卸载 |
+| `scan.py` | 核心扫描引擎（IPv4 `masscan` + IPv6 高并发探测 + `ipv4.090227.xyz` 校验） |
+| `install.sh` | 主控端一键部署脚本（自动启动 Master 与本机 Agent） |
+| `proxyip-master.service` | Master systemd 服务单元 |
