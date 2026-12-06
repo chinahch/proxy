@@ -226,6 +226,14 @@ def sanitize_batch_name(name: str) -> str:
     return cleaned.strip(". ") or time.strftime("scan_%Y%m%d_%H%M%S")
 
 
+def format_txt_line(r: dict) -> str:
+    region = f"{r.get('colo', '')} {r.get('asn', '')}".strip()
+    parts = [r.get("target", ""), r.get("exit_ip", "")]
+    if region:
+        parts.append(region)
+    return " | ".join(p for p in parts if p)
+
+
 def save_cluster_results_locked():
     name = STATE.get("task_name")
     if not name:
@@ -235,7 +243,8 @@ def save_cluster_results_locked():
     json_path = RESULTS_DIR / f"{name}.json"
     tmp_txt = RESULTS_DIR / f".{name}.txt.tmp"
     tmp_json = RESULTS_DIR / f".{name}.json.tmp"
-    tmp_txt.write_text("\n".join(r["target"] for r in STATE["results"]) + ("\n" if STATE["results"] else ""), encoding="utf-8")
+    lines = [format_txt_line(r) for r in STATE["results"]]
+    tmp_txt.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
     tmp_json.write_text(json.dumps(STATE["results"], ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp_txt, txt_path)
     os.replace(tmp_json, json_path)
@@ -539,7 +548,11 @@ function copyValid(){
 function exportTxt(){
   if(!lastResults.length) return toast('暂无有效结果');
   const bn = document.getElementById('batchName').value.trim();
-  const blob = new Blob([lastResults.map(x=>x.target).join('\n')], {type:'text/plain'});
+  const lines = lastResults.map(x=>{
+    const region = ((x.colo||'') + ' ' + (x.asn||'')).trim();
+    return [x.target, x.exit_ip, region].filter(Boolean).join(' | ');
+  });
+  const blob = new Blob([lines.join('\n') + '\n'], {type:'text/plain'});
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = (bn || 'proxyip_cluster_valid') + '.txt'; a.click();
 }
