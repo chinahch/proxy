@@ -207,6 +207,7 @@ def serialize_agents_locked():
             "ip": ag["ip"],
             "online": online,
             "enabled": ag.get("enabled", True),
+            "has_masscan": ag.get("has_masscan", True),
             "busy": ag["running"],
             "status_text": status_text,
             "progress": ag["progress"],
@@ -454,8 +455,11 @@ function renderNodes(nodes){
     const rmBtn = n.online
       ? `<button class="danger sm" onclick="nodeCmd('${esc(n.id)}','uninstall','${esc(n.name)}')">卸载</button>`
       : `<button class="ghost sm" onclick="delNode('${esc(n.id)}')">移除</button>`;
+    const tag = n.has_masscan === false
+      ? ' <span style="background:#7f1d1d;color:#fca5a5;padding:1px 6px;border-radius:4px;font-size:11px;margin-left:4px">无masscan</span>'
+      : '';
     return `<tr>
-      <td><b>${esc(n.name)}</b></td>
+      <td><b>${esc(n.name)}</b>${tag}</td>
       <td>${esc(n.ip)} (${esc(n.hostname)})</td>
       <td><span class="dot ${dot}"></span>${esc(n.status_text)}</td>
       <td><span class="mini-prog"><span class="mini-bar" style="width:${n.progress||0}%"></span></span>${n.progress||0}% · ${esc(n.stage||'')}</td>
@@ -745,6 +749,16 @@ echo ""
 echo "[✓] ProxyIP Agent 安装并上线完成！"
 echo "    - 节点名称: ${{NODE_NAME}}"
 echo "    - 主控面板: ${{MASTER_URL}}"
+IFACE_ARG=""
+if [ -z "$(ip -4 route show default 2>/dev/null || true)" ]; then
+  DEV="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{{for(i=1;i<=NF;i++) if($i=="dev") {{print $(i+1); exit}}}}' || true)"
+  [ -n "${{DEV}}" ] && IFACE_ARG="--interface ${{DEV}}"
+fi
+if masscan 1.1.1.1 -p 443 --rate 100 --wait 0 ${{IFACE_ARG}} >/dev/null 2>&1; then
+  echo "    - [✓] masscan 权限检测通过（支持 1-65535 全端口极速扫描）"
+else
+  echo "    - [!] 警告: 当前机器不支持 masscan 原始发包（可能为受限 LXC/OpenVZ 容器），仅适合扫少端口或 IP:Port，不建议用于 1-65535 全端口扫描！"
+fi
 """
             body = script.encode("utf-8")
             self.send_response(200)
@@ -816,6 +830,7 @@ echo "    - 主控面板: ${{MASTER_URL}}"
                         "hostname": str(data.get("hostname") or ""),
                         "ip": str(data.get("ip") or self.client_address[0]),
                         "has_v6": bool(data.get("has_v6", True)),
+                        "has_masscan": bool(data.get("has_masscan", True)),
                         "enabled": True,
                         "pending_cmds": [],
                     }
@@ -826,6 +841,8 @@ echo "    - 主控面板: ${{MASTER_URL}}"
                     ag["ip"] = str(data.get("ip") or ag["ip"])
                     if "has_v6" in data:
                         ag["has_v6"] = bool(data["has_v6"])
+                    if "has_masscan" in data:
+                        ag["has_masscan"] = bool(data["has_masscan"])
                 ag["last_seen"] = time.time()
                 ag["running"] = bool(data.get("running", False))
                 ag["task_id"] = str(data.get("task_id", ""))

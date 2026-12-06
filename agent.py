@@ -68,6 +68,29 @@ def check_has_v6() -> bool:
         return False
 
 
+def check_has_masscan() -> bool:
+    if not shutil.which("masscan"):
+        return False
+    try:
+        cmd = ["masscan", "1.1.1.1", "-p", "443", "--rate", "100", "--wait", "0"]
+        r0 = subprocess.run(["ip", "-4", "route", "show", "default"], capture_output=True, text=True, timeout=2)
+        if not r0.stdout.strip():
+            r1 = subprocess.run(["ip", "-4", "route", "get", "1.1.1.1"], capture_output=True, text=True, timeout=2)
+            prev = ""
+            for tok in r1.stdout.split():
+                if prev == "dev":
+                    cmd.extend(["--interface", tok])
+                    break
+                prev = tok
+    except Exception:
+        pass
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
 def append_log(line: str):
     with STATE["lock"]:
         if line.startswith("PROGRESS:"):
@@ -138,7 +161,7 @@ def run_scan_job(task_id: str, targets: str, ports: str, rate: int, concurrency:
                 STATE["stage"] = "扫描完成"
 
 
-def post_heartbeat(agent_id: str, local_ip: str, has_v6: bool):
+def post_heartbeat(agent_id: str, local_ip: str, has_v6: bool, has_masscan: bool):
     with STATE["lock"]:
         logs_to_send = list(STATE["logs"])
         STATE["logs"].clear()
@@ -154,6 +177,7 @@ def post_heartbeat(agent_id: str, local_ip: str, has_v6: bool):
         "hostname": socket.gethostname(),
         "ip": local_ip,
         "has_v6": has_v6,
+        "has_masscan": has_masscan,
         "running": running,
         "task_id": task_id,
         "progress": progress,
@@ -170,7 +194,7 @@ def post_heartbeat(agent_id: str, local_ip: str, has_v6: bool):
         return json.loads(resp.read().decode("utf-8"))
 
 
-def do_update(agent_id: str, local_ip: str, has_v6: bool):
+def do_update(agent_id: str, local_ip: str, has_v6: bool, has_masscan: bool):
     append_log("[*] 收到主控更新指令，正在拉取最新 scan.py 与 agent.py...")
     if shutil.which("apt-get"):
         subprocess.run(
@@ -190,7 +214,7 @@ def do_update(agent_id: str, local_ip: str, has_v6: bool):
         os.chmod(dest, 0o755)
     append_log("[✓] 更新完成，正在重启 Agent...")
     try:
-        post_heartbeat(agent_id, local_ip, has_v6)
+        post_heartbeat(agent_id, local_ip, has_v6, has_masscan)
     except Exception:
         pass
     if shutil.which("systemctl") and os.path.exists("/etc/systemd/system/proxyip-agent.service"):
@@ -237,12 +261,13 @@ def main():
     agent_id = get_agent_id()
     local_ip = get_local_ip()
     has_v6 = check_has_v6()
-    print(f"[*] ProxyIP Agent 启动: id={agent_id} name={NODE_NAME} v6={has_v6} master={MASTER_URL}", flush=True)
-    append_log(f"[*] Agent 已上线 ({local_ip}, IPv6={'支持' if has_v6 else '不支持'})")
+    has_masscan = check_has_masscan()
+    print(f"[*] ProxyIP Agent 启动: id={agent_id} name={NODE_NAME} v6={has_v6} masscan={has_masscan} master={MASTER_URL}", flush=True)
+    append_log(f"[*] Agent 已上线 ({local_ip}, IPv6={'支持' if has_v6 else '不支持'}, masscan={'可用' if has_masscan else '受限'})")
 
     while True:
         try:
-            resp = post_heartbeat(agent_id, local_ip, has_v6)
+            resp = post_heartbeat(agent_id, local_ip, has_v6, has_masscan)
             cmd = resp.get("command")
             if cmd:
                 ctype = cmd.get("type")
@@ -276,7 +301,7 @@ def main():
                             STATE["stage"] = "已停止"
                             STATE["logs"].append("[!] 收到主控停止指令")
                 elif ctype == "update":
-                    do_update(agent_id, local_ip, has_v6)
+                    do_update(agent_id, local_ip, has_v6, has_masscan)
                 elif ctype == "uninstall":
                     do_uninstall()
         except Exception as e:
