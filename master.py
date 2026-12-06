@@ -227,25 +227,43 @@ def sanitize_batch_name(name: str) -> str:
     return cleaned.strip(". ") or time.strftime("scan_%Y%m%d_%H%M%S")
 
 
+def _disp_width(s: str) -> int:
+    return sum(2 if ord(ch) > 127 else 1 for ch in s)
+
+
+def _pad_cell(s: str, width: int, align: str = "left") -> str:
+    pad = max(0, width - _disp_width(s))
+    return (" " * pad + s) if align == "right" else (s + " " * pad)
+
+
 def format_txt_lines(results: list) -> list:
     if not results:
         return []
+    headers = ["IP及端口", "TCP延迟", "代理耗时", "出口IP", "地区", "ASN", "来源节点"]
+    aligns = ["left", "right", "right", "left", "left", "right", "left"]
     rows = []
     for r in results:
         tcp_str = f"{r['tcp_ms']} ms" if r.get("tcp_ms") is not None else "-"
         lat_str = f"{r.get('latency_ms', '-')} ms"
-        region = f"{r.get('colo', '')} {r.get('asn', '')}".strip()
-        rows.append((r.get("target", ""), tcp_str, lat_str, r.get("exit_ip", ""), region))
-    w0 = max(len(x[0]) for x in rows)
-    w1 = max(len(x[1]) for x in rows)
-    w2 = max(len(x[2]) for x in rows)
-    w3 = max(len(x[3]) for x in rows)
-    out = []
-    for t, tcp, lat, ex, reg in rows:
-        line = f"{t:<{w0}} | {tcp:>{w1}} | {lat:>{w2}} | {ex:<{w3}}"
-        if reg:
-            line += f" | {reg}"
-        out.append(line)
+        rows.append([
+            str(r.get("target", "")),
+            tcp_str,
+            lat_str,
+            str(r.get("exit_ip", "")),
+            str(r.get("colo", "")),
+            str(r.get("asn", "")),
+            str(r.get("node", "")),
+        ])
+    widths = [
+        max(_disp_width(headers[i]), max(_disp_width(row[i]) for row in rows))
+        for i in range(len(headers))
+    ]
+    border = "+" + "+".join("-" * (w + 2) for w in widths) + "+"
+    header_line = "| " + " | ".join(_pad_cell(headers[i], widths[i], aligns[i]) for i in range(len(headers))) + " |"
+    out = [f"有效 ProxyIP 扫描结果（{len(results)}条）", "", border, header_line, border]
+    for row in rows:
+        out.append("| " + " | ".join(_pad_cell(row[i], widths[i], aligns[i]) for i in range(len(headers))) + " |")
+    out.append(border)
     return out
 
 
@@ -563,25 +581,28 @@ function copyValid(){
   if(!lastResults.length) return toast('暂无有效结果');
   copyText(lastResults.map(x=>x.target).join('\n'), '已复制 ' + lastResults.length + ' 条结果');
 }
+function dispW(s){ let w=0; for(const ch of String(s||'')) w += ch.charCodeAt(0) > 127 ? 2 : 1; return w; }
+function padCell(s, w, align){ const p = Math.max(0, w - dispW(s)); return align === 'right' ? ' '.repeat(p) + s : s + ' '.repeat(p); }
 function exportTxt(){
   if(!lastResults.length) return toast('暂无有效结果');
   const bn = document.getElementById('batchName').value.trim();
+  const headers = ['IP及端口', 'TCP延迟', '代理耗时', '出口IP', '地区', 'ASN', '来源节点'];
+  const aligns = ['left', 'right', 'right', 'left', 'left', 'right', 'left'];
   const rows = lastResults.map(x=>[
-    x.target || '',
+    String(x.target || ''),
     x.tcp_ms != null ? x.tcp_ms + ' ms' : '-',
     (x.latency_ms != null ? x.latency_ms : '-') + ' ms',
-    x.exit_ip || '',
-    ((x.colo||'') + ' ' + (x.asn||'')).trim()
+    String(x.exit_ip || ''),
+    String(x.colo || ''),
+    String(x.asn || ''),
+    String(x.node || '')
   ]);
-  const w0 = Math.max(...rows.map(r=>r[0].length));
-  const w1 = Math.max(...rows.map(r=>r[1].length));
-  const w2 = Math.max(...rows.map(r=>r[2].length));
-  const w3 = Math.max(...rows.map(r=>r[3].length));
-  const lines = rows.map(r=>{
-    let s = `${r[0].padEnd(w0)} | ${r[1].padStart(w1)} | ${r[2].padStart(w2)} | ${r[3].padEnd(w3)}`;
-    if(r[4]) s += ` | ${r[4]}`;
-    return s;
-  });
+  const widths = headers.map((h, i)=>Math.max(dispW(h), ...rows.map(r=>dispW(r[i]))));
+  const border = '+' + widths.map(w=>'-'.repeat(w + 2)).join('+') + '+';
+  const hdrLine = '| ' + headers.map((h, i)=>padCell(h, widths[i], aligns[i])).join(' | ') + ' |';
+  const lines = [`有效 ProxyIP 扫描结果（${lastResults.length}条）`, '', border, hdrLine, border];
+  for(const r of rows) lines.push('| ' + r.map((v, i)=>padCell(v, widths[i], aligns[i])).join(' | ') + ' |');
+  lines.push(border);
   const blob = new Blob([lines.join('\n') + '\n'], {type:'text/plain'});
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob); a.download = (bn || 'proxyip_cluster_valid') + '.txt'; a.click();
