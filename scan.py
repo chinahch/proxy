@@ -74,18 +74,34 @@ async def check_one(ip: str, port: int, timeout: float, ssl_ctx: ssl.SSLContext,
             await asyncio.wait_for(writer.drain(), timeout=timeout)
 
             raw = bytearray()
+            content_len = None
+            is_chunked = False
+            sep = -1
             while len(raw) < 16384:
                 chunk = await asyncio.wait_for(reader.read(4096), timeout=timeout)
                 if not chunk:
                     break
                 raw.extend(chunk)
+                if sep < 0:
+                    sep = raw.find(b"\r\n\r\n")
+                    if sep >= 0:
+                        hdr = raw[:sep].decode("latin-1", errors="replace")
+                        m_cl = re.search(r"(?im)^content-length:\s*(\d+)\b", hdr)
+                        if m_cl:
+                            content_len = int(m_cl.group(1))
+                        is_chunked = bool(re.search(r"(?im)^transfer-encoding:\s*chunked\b", hdr))
+                if sep >= 0:
+                    body_len = len(raw) - (sep + 4)
+                    if content_len is not None and body_len >= content_len:
+                        break
+                    if is_chunked and (raw.endswith(b"\r\n0\r\n\r\n") or raw[sep + 4:].startswith(b"0\r\n\r\n")):
+                        break
             total_ms = int((time.monotonic() - t0) * 1000)
 
-            sep = raw.find(b"\r\n\r\n")
             if sep < 0:
                 return None
             header_text = raw[:sep].decode("latin-1", errors="replace")
-            body_bytes = bytes(raw[sep + 4:])
+            body_bytes = bytes(raw[sep + 4:sep + 4 + content_len] if content_len is not None else raw[sep + 4:])
 
             m = re.match(r"HTTP/\d\.\d\s+(\d{3})", header_text)
             status = int(m.group(1)) if m else 0
