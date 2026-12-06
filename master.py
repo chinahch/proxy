@@ -3,8 +3,11 @@ import ipaddress
 import json
 import os
 import secrets
+import shutil
+import subprocess
 import threading
 import time
+import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -319,6 +322,10 @@ HTML = r"""<!doctype html>
 
     <label>
       <span>已连接 Agent 节点 (<b id="onlineCount">0</b>/<b id="totalNodes">0</b> 在线) — 任务会自动按在线节点数平摊</span>
+      <span class="chips">
+        <span class="chip" onclick="updateAllNodes()">一键更新全部节点</span>
+        <span class="chip" onclick="updateMaster()">更新主控面板</span>
+      </span>
     </label>
     <table>
       <thead><tr><th>节点名称</th><th>IP / 主机名</th><th>状态</th><th>进度 / 阶段</th><th>命中</th><th>远程控制</th></tr></thead>
@@ -424,6 +431,24 @@ async function nodeCmd(id, type, name){
   if(!res.ok) return toast(d.error || '操作失败');
   toast(type === 'uninstall' ? `已下发卸载指令至 ${name}` : `已下发更新指令至 ${name}`);
   schedulePoll(500);
+}
+
+async function updateAllNodes(){
+  const res = await fetch('/api/nodes/update_all',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+  const d = await res.json();
+  if(!res.ok) return toast(d.error || '操作失败');
+  toast(`已向 ${d.count} 个在线节点下发更新`);
+  schedulePoll(500);
+}
+
+async function updateMaster(){
+  if(!confirm('将从 GitHub 拉取最新代码并重启主控面板，确定继续？')) return;
+  toast('正在更新主控面板...');
+  const res = await fetch('/api/master/update',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+  const d = await res.json();
+  if(!res.ok) return toast(d.error || '更新失败');
+  toast('主控更新完成，正在重启，2秒后自动刷新...');
+  setTimeout(()=>location.reload(), 2500);
 }
 
 async function toggleNode(id){
@@ -727,6 +752,42 @@ echo "    - 服务状态: systemctl status proxyip-agent.service"
                     return self.send_json(404, {"error": "节点不存在"})
                 ag["pending_cmds"].append({"type": ctype})
             append_log(f"[*] 已向 [{ag['name']}] 队列下发 {ctype} 指令")
+            return self.send_json(200, {"ok": True})
+
+        if parsed.path == "/api/nodes/update_all":
+            now = time.time()
+            cnt = 0
+            with STATE["lock"]:
+                for ag in AGENTS.values():
+                    if (now - ag["last_seen"]) <= ONLINE_TTL:
+                        ag["pending_cmds"].append({"type": "update"})
+                        cnt += 1
+            if cnt == 0:
+                return self.send_json(400, {"error": "没有在线的 Agent 节点"})
+            append_log(f"[*] 已向全部 {cnt} 个在线节点下发一键更新指令")
+            return self.send_json(200, {"ok": True, "count": cnt})
+
+        if parsed.path == "/api/master/update":
+            try:
+                base_raw = "https://raw.githubusercontent.com/chinahch/proxy/main"
+                for fname in ("master.py", "agent.py", "scan.py"):
+                    req = urllib.request.Request(f"{base_raw}/{fname}", headers={"User-Agent": "ProxyIP-Master"})
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        content = resp.read()
+                    dest = DATA_DIR / fname
+                    tmp = dest.with_suffix(".py.tmp")
+                    tmp.write_bytes(content)
+                    os.replace(tmp, dest)
+                    os.chmod(dest, 0o755)
+            except Exception as e:
+                return self.send_json(500, {"error": f"拉取 GitHub 更新失败: {e}"})
+
+            def _restart():
+                time.sleep(0.5)
+                if shutil.which("systemctl") and os.path.exists("/etc/systemd/system/proxyip-master.service"):
+                    subprocess.Popen(["systemctl", "restart", "proxyip-master.service"])
+
+            threading.Thread(target=_restart, daemon=True).start()
             return self.send_json(200, {"ok": True})
 
         if parsed.path == "/api/nodes/toggle":
