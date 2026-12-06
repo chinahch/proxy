@@ -1,59 +1,52 @@
 #!/usr/bin/env python3
-import concurrent.futures
 import ipaddress
 import json
 import os
+import secrets
 import threading
 import time
-import urllib.error
-import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-DEFAULT_DIR = Path("/opt/proxyip-scanner")
-NODES_FILE = Path(
-    os.environ.get(
-        "PROXYIP_NODES_FILE",
-        str(DEFAULT_DIR / "nodes.json") if DEFAULT_DIR.exists() else str(Path(__file__).with_name("nodes.json")),
-    )
-)
+CODE_DIR = Path(__file__).resolve().parent
+DATA_DIR = Path("/opt/proxyip-scanner") if Path("/opt/proxyip-scanner").exists() else CODE_DIR
+CLUSTER_FILE = Path(os.environ.get("PROXYIP_CLUSTER_FILE", str(DATA_DIR / "cluster.json")))
 MASTER_PORT = int(os.environ.get("PROXYIP_MASTER_PORT", "8900"))
+ONLINE_TTL = 10.0
 
+
+def load_cluster_cfg():
+    if CLUSTER_FILE.exists():
+        try:
+            cfg = json.loads(CLUSTER_FILE.read_text(encoding="utf-8"))
+            if isinstance(cfg, dict) and cfg.get("token"):
+                return cfg
+        except Exception:
+            pass
+    cfg = {"token": os.environ.get("PROXYIP_TOKEN", "").strip() or secrets.token_hex(12)}
+    CLUSTER_FILE.parent.mkdir(parents=True, exist_ok=True)
+    CLUSTER_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    return cfg
+
+
+CLUSTER_CFG = load_cluster_cfg()
+CLUSTER_TOKEN = os.environ.get("PROXYIP_TOKEN", "").strip() or CLUSTER_CFG["token"]
+
+AGENTS = {}  # id -> dict
 STATE = {
     "running": False,
+    "task_id": "",
+    "assigned_ids": set(),
     "progress": 0,
     "stage": "空闲",
-    "targets": "",
-    "ports": "1-65535",
-    "rate": 10000,
-    "concurrency": 150,
     "logs": [],
     "log_offset": 0,
     "results": [],
-    "active_nodes": {},  # node_id -> {"node": dict, "cursor": int, "progress": int, "stage": str, "running": bool, "hits": int, "error": str}
     "stop_flag": False,
     "lock": threading.Lock(),
 }
-
-
-def load_nodes():
-    if NODES_FILE.exists():
-        try:
-            data = json.loads(NODES_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, list):
-                return data
-        except Exception:
-            pass
-    return []
-
-
-def save_nodes(nodes):
-    NODES_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = NODES_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(nodes, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, NODES_FILE)
 
 
 def append_log(line: str):
@@ -63,61 +56,6 @@ def append_log(line: str):
             drop = len(STATE["logs"]) - 800
             STATE["logs"] = STATE["logs"][drop:]
             STATE["log_offset"] += drop
-
-
-def normalize_url(url: str) -> str:
-    u = url.strip().rstrip("/")
-    if u and not u.startswith(("http://", "https://")):
-        u = "http://" + u
-    return u
-
-
-def node_request(node: dict, path: str, method: str = "GET", payload=None, timeout: float = 4.0):
-    url = normalize_url(node["url"]) + path
-    headers = {}
-    token = str(node.get("token") or "").strip()
-    if token:
-        headers["X-Token"] = token
-    data = None
-    if payload is not None:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            return True, resp.status, json.loads(raw) if raw else {}
-    except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8", errors="replace")
-        try:
-            err_obj = json.loads(raw)
-        except Exception:
-            err_obj = {"error": raw or str(e)}
-        return False, e.code, err_obj
-    except Exception as e:
-        return False, 0, {"error": str(e)}
-
-
-def probe_node(node: dict) -> dict:
-    if not node.get("enabled", True):
-        return {**node, "online": False, "busy": False, "status_text": "已禁用", "progress": 0, "stage": "已禁用", "hits": 0}
-    ok, code, data = node_request(node, "/api/status?since=999999999", timeout=3.0)
-    if not ok:
-        msg = "认证失败(401)" if code == 401 else f"离线 ({data.get('error', code)})"
-        return {**node, "online": False, "busy": False, "status_text": msg, "progress": 0, "stage": msg, "hits": 0}
-    busy = bool(data.get("running", False))
-    prog = int(data.get("progress", 0))
-    stage = str(data.get("stage", "空闲"))
-    hits = len(data.get("results") or [])
-    return {
-        **node,
-        "online": True,
-        "busy": busy,
-        "status_text": "扫描中" if busy else "在线空闲",
-        "progress": prog,
-        "stage": stage,
-        "hits": hits,
-    }
 
 
 def parse_target_lines(text: str):
@@ -130,7 +68,6 @@ def parse_target_lines(text: str):
 
 
 def split_cidrs_for_workers(items: list, worker_count: int) -> list:
-    """If there are fewer target items than workers, split CIDR networks so work spreads evenly."""
     if worker_count <= 1 or len(items) >= worker_count:
         return items
     expanded = []
@@ -154,7 +91,6 @@ def split_cidrs_for_workers(items: list, worker_count: int) -> list:
 
 
 def split_ports_for_workers(ports_str: str, worker_count: int):
-    """Split a port range/list into worker_count chunks if possible."""
     if worker_count <= 1:
         return [ports_str]
     s = (ports_str or "1-65535").strip()
@@ -172,7 +108,6 @@ def split_ports_for_workers(ports_str: str, worker_count: int):
                     chunks.append(f"{cur}" if cur == end else f"{cur}-{end}")
                     cur = end + 1
                 return chunks
-    # Comma-separated explicit ports
     parts = [p.strip() for p in s.split(",") if p.strip()]
     if len(parts) >= worker_count:
         buckets = [[] for _ in range(worker_count)]
@@ -182,97 +117,96 @@ def split_ports_for_workers(ports_str: str, worker_count: int):
     return [s]
 
 
-def plan_assignments(targets_text: str, ports_str: str, online_nodes: list):
-    """Return list of (node, node_targets_text, node_ports_str)."""
+def plan_assignments(targets_text: str, ports_str: str, ready_agents: list):
     raw_items = parse_target_lines(targets_text)
-    if not raw_items or not online_nodes:
+    if not raw_items or not ready_agents:
         return []
-    n = len(online_nodes)
+    n = len(ready_agents)
     items = split_cidrs_for_workers(raw_items, n)
 
     if len(items) >= n:
         buckets = [[] for _ in range(n)]
         for idx, item in enumerate(items):
             buckets[idx % n].append(item)
-        return [(online_nodes[i], "\n".join(buckets[i]), ports_str) for i in range(n) if buckets[i]]
+        return [(ready_agents[i], "\n".join(buckets[i]), ports_str) for i in range(n) if buckets[i]]
 
-    # Fewer targets than workers: try splitting ports across all workers
     port_chunks = split_ports_for_workers(ports_str, n)
     if len(port_chunks) > 1:
         all_targets = "\n".join(items)
-        return [(online_nodes[i], all_targets, port_chunks[i]) for i in range(len(port_chunks))]
+        return [(ready_agents[i], all_targets, port_chunks[i]) for i in range(len(port_chunks))]
 
-    # Otherwise use as many workers as targets
-    return [(online_nodes[i], items[i], ports_str) for i in range(len(items))]
+    return [(ready_agents[i], items[i], ports_str) for i in range(len(items))]
 
 
-def aggregator_loop():
-    while True:
-        with STATE["lock"]:
-            if not STATE["running"]:
-                return
-            active_items = list(STATE["active_nodes"].items())
+def serialize_agents_locked():
+    now = time.time()
+    out = []
+    for ag in AGENTS.values():
+        online = (now - ag["last_seen"]) <= ONLINE_TTL
+        if not online:
+            status_text = "离线"
+        elif not ag.get("enabled", True):
+            status_text = "已禁用"
+        elif ag["running"]:
+            status_text = "扫描中"
+        else:
+            status_text = "在线空闲"
+        out.append({
+            "id": ag["id"],
+            "name": ag["name"],
+            "hostname": ag["hostname"],
+            "ip": ag["ip"],
+            "online": online,
+            "enabled": ag.get("enabled", True),
+            "busy": ag["running"],
+            "status_text": status_text,
+            "progress": ag["progress"],
+            "stage": ag["stage"] if online else "连接超时",
+            "hits": len(ag.get("results") or []),
+        })
+    return out
 
-        def poll_one(nid, info):
-            node = info["node"]
-            ok, code, data = node_request(node, f"/api/status?since={info['cursor']}", timeout=4.0)
-            return nid, ok, code, data
 
-        all_results_map = {}
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, max(1, len(active_items)))) as ex:
-            futs = [ex.submit(poll_one, nid, info) for nid, info in active_items]
-            for fut in concurrent.futures.as_completed(futs):
-                nid, ok, code, data = fut.result()
-                with STATE["lock"]:
-                    info = STATE["active_nodes"].get(nid)
-                    if not info:
-                        continue
-                    node_name = info["node"]["name"]
-                    if not ok:
-                        info["error"] = str(data.get("error", code))
-                        info["running"] = False
-                        info["stage"] = f"连接异常: {info['error']}"
-                        continue
-                    info["error"] = ""
-                    info["running"] = bool(data.get("running", False))
-                    info["progress"] = int(data.get("progress", 0))
-                    info["stage"] = str(data.get("stage", ""))
-                    info["cursor"] = int(data.get("next_since", info["cursor"]))
-                    new_logs = data.get("logs") or []
-                    node_res = data.get("results") or []
-                    info["hits"] = len(node_res)
-                    for item in node_res:
-                        t = item.get("target")
-                        if not t:
-                            continue
-                        prev = all_results_map.get(t)
-                        if prev is None or item.get("latency_ms", 999999) < prev.get("latency_ms", 999999):
-                            all_results_map[t] = {**item, "node": node_name}
-                for line in new_logs:
-                    append_log(f"[{node_name}] {line}")
+def recompute_cluster_progress_locked():
+    if not STATE["running"] or not STATE["assigned_ids"]:
+        return
+    now = time.time()
+    assigned = [AGENTS[aid] for aid in STATE["assigned_ids"] if aid in AGENTS]
+    if not assigned:
+        STATE["running"] = False
+        STATE["stage"] = "节点已全部离线或移除"
+        return
 
-        with STATE["lock"]:
-            infos = list(STATE["active_nodes"].values())
-            still_running = any(i["running"] for i in infos)
-            avg_prog = int(sum(i["progress"] for i in infos) / max(1, len(infos)))
-            merged = sorted(all_results_map.values(), key=lambda x: x.get("latency_ms", 999999))
-            if merged or not still_running:
-                # Preserve previous results if a transient poll failed while running
-                if merged:
-                    STATE["results"] = merged
-            STATE["progress"] = 100 if (not still_running and not STATE["stop_flag"]) else avg_prog
-            active_cnt = sum(1 for i in infos if i["running"])
-            if still_running:
-                STATE["stage"] = f"集群扫描中：{active_cnt}/{len(infos)} 节点运行中 · 已汇总命中 {len(STATE['results'])} 个"
-            else:
-                STATE["running"] = False
-                if STATE["stop_flag"]:
-                    STATE["stage"] = "已停止"
-                else:
-                    STATE["progress"] = 100
-                    STATE["stage"] = f"集群扫描完成 · 共命中 {len(STATE['results'])} 个有效 ProxyIP"
-                return
-        time.sleep(1.0)
+    merged = {}
+    still_running = False
+    prog_sum = 0
+    for ag in assigned:
+        online = (now - ag["last_seen"]) <= ONLINE_TTL
+        if ag["running"] and online:
+            still_running = True
+        prog_sum += ag["progress"]
+        if ag.get("task_id") == STATE["task_id"]:
+            for item in ag.get("results") or []:
+                t = item.get("target")
+                if not t:
+                    continue
+                prev = merged.get(t)
+                if prev is None or item.get("latency_ms", 999999) < prev.get("latency_ms", 999999):
+                    merged[t] = {**item, "node": ag["name"]}
+
+    STATE["results"] = sorted(merged.values(), key=lambda x: x.get("latency_ms", 999999))
+    avg_prog = int(prog_sum / max(1, len(assigned)))
+    if still_running:
+        active_cnt = sum(1 for ag in assigned if ag["running"] and (now - ag["last_seen"]) <= ONLINE_TTL)
+        STATE["progress"] = avg_prog
+        STATE["stage"] = f"集群扫描中：{active_cnt}/{len(assigned)} 个 Agent 运行中 · 已汇总命中 {len(STATE['results'])} 个"
+    else:
+        STATE["running"] = False
+        if STATE["stop_flag"]:
+            STATE["stage"] = "已停止"
+        else:
+            STATE["progress"] = 100
+            STATE["stage"] = f"集群扫描完成 · 共命中 {len(STATE['results'])} 个有效 ProxyIP"
 
 
 HTML = r"""<!doctype html>
@@ -280,12 +214,12 @@ HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ProxyIP 分布式集群扫描面板</title>
+<title>ProxyIP Agent 集群调度面板</title>
 <style>
   :root{--bg:#0b1120;--card:#131c31;--bd:#24324d;--tx:#e2e8f0;--mut:#94a3b8;--pri:#0ea5e9;--pri-h:#0284c7;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444}
   *{box-sizing:border-box}
   body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg);color:var(--tx);margin:0;padding:24px}
-  .wrap{max-width:1120px;margin:0 auto}
+  .wrap{max-width:1160px;margin:0 auto}
   h1{font-size:21px;margin:0 0 16px;color:#38bdf8;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
   .badge{padding:3px 10px;border-radius:999px;font-size:12px;background:#0c4a6e;color:#7dd3fc;font-weight:500}
   .card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:18px;margin-bottom:16px}
@@ -294,8 +228,9 @@ HTML = r"""<!doctype html>
   textarea:focus,input:focus{border-color:var(--pri)}
   textarea{min-height:104px;resize:vertical}
   .row{display:grid;grid-template-columns:1.3fr 1fr 1fr;gap:12px;margin-top:12px}
-  .node-form{display:grid;grid-template-columns:1fr 1.6fr 1fr auto;gap:10px;align-items:end;margin-top:12px}
-  @media(max-width:800px){.row,.node-form{grid-template-columns:1fr}}
+  .cmd-box{display:flex;gap:10px;align-items:center;margin-bottom:12px;background:#090e1a;border:1px solid var(--bd);border-radius:8px;padding:8px 12px}
+  .cmd-box code{flex:1;font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#7dd3fc;word-break:break-all}
+  @media(max-width:800px){.row{grid-template-columns:1fr}}
   .chips{display:flex;gap:6px;flex-wrap:wrap}
   .chip{background:#1e293b;color:#cbd5e1;border:1px solid #334155;border-radius:6px;padding:3px 8px;font-size:11px;cursor:pointer}
   .chip:hover{border-color:var(--pri);color:#fff}
@@ -305,7 +240,7 @@ HTML = r"""<!doctype html>
   .primary{background:var(--pri);color:#fff}.primary:hover{background:var(--pri-h)}.primary:disabled{opacity:.45;cursor:not-allowed}
   .danger{background:#dc2626;color:#fff}.danger:hover{background:#b91c1c}.danger:disabled{opacity:.45;cursor:not-allowed}
   .ghost{background:#1e293b;color:#e2e8f0;border:1px solid #334155}.ghost:hover{background:#293548}
-  .sm{padding:5px 10px;font-size:12px}
+  .sm{padding:5px 9px;font-size:12px}
   .prog-wrap{margin-top:14px;background:#090e1a;border:1px solid var(--bd);border-radius:999px;height:10px;overflow:hidden}
   .prog-bar{height:100%;width:0%;background:linear-gradient(90deg,#0284c7,#38bdf8);transition:width .25s ease}
   .prog-meta{display:flex;justify-content:space-between;font-size:12px;color:var(--mut);margin-top:6px}
@@ -317,7 +252,7 @@ HTML = r"""<!doctype html>
   tbody tr.copyable:hover{background:#1a2742}
   .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
   .dot-ok{background:var(--ok)}.dot-busy{background:var(--warn)}.dot-off{background:var(--err)}
-  .mini-prog{width:80px;height:6px;background:#090e1a;border:1px solid var(--bd);border-radius:999px;overflow:hidden;display:inline-block;vertical-align:middle;margin-right:6px}
+  .mini-prog{width:70px;height:6px;background:#090e1a;border:1px solid var(--bd);border-radius:999px;overflow:hidden;display:inline-block;vertical-align:middle;margin-right:6px}
   .mini-bar{height:100%;background:var(--pri)}
   .toast{position:fixed;right:20px;bottom:20px;background:#0284c7;color:#fff;padding:10px 16px;border-radius:8px;font-size:13px;font-weight:500;opacity:0;transform:translateY(8px);transition:all .2s;pointer-events:none;z-index:99}
   .toast.show{opacity:1;transform:translateY(0)}
@@ -325,31 +260,30 @@ HTML = r"""<!doctype html>
 </head>
 <body>
 <div class="wrap">
-  <h1>ProxyIP 分布式集群扫描面板 <span class="badge">Master 多机调度中心</span></h1>
+  <h1>ProxyIP Agent 集群调度面板 <span class="badge">反向 Agent · 免开端口 · 面板直控更新/卸载</span></h1>
 
   <div class="card">
     <label>
-      <span>检测节点服务器 (<b id="onlineCount">0</b>/<b id="totalNodes">0</b> 在线) — 任务会自动按节点数平摊拆分</span>
-      <span class="chips">
-        <span class="chip" onclick="copyJoinCmd()">复制新服务器一键对接命令</span>
-        <span class="chip" onclick="refreshNodes()">刷新节点状态</span>
-      </span>
+      <span>新服务器一键接入命令（在任意新 Linux VPS 的 root 下执行，无需开放 8899 端口，自动连接主控）</span>
+      <span class="chips"><span>集群 Token: <b id="tokenTxt">__TOKEN__</b></span></span>
+    </label>
+    <div class="cmd-box">
+      <code id="joinCmd"></code>
+      <button class="primary sm" onclick="copyJoinCmd()">复制命令</button>
+    </div>
+
+    <label>
+      <span>已连接 Agent 节点 (<b id="onlineCount">0</b>/<b id="totalNodes">0</b> 在线) — 任务会自动按在线节点数平摊</span>
     </label>
     <table>
-      <thead><tr><th>节点名称</th><th>节点地址</th><th>状态</th><th>进度 / 阶段</th><th>命中</th><th>操作</th></tr></thead>
+      <thead><tr><th>节点名称</th><th>IP / 主机名</th><th>状态</th><th>进度 / 阶段</th><th>命中</th><th>远程控制</th></tr></thead>
       <tbody id="nodeBody"></tbody>
     </table>
-    <div class="node-form">
-      <div><label style="margin-bottom:4px">节点名称</label><input id="nName" placeholder="例如: 香港节点1"></div>
-      <div><label style="margin-bottom:4px">节点地址 (Worker URL)</label><input id="nUrl" placeholder="例如: http://154.31.157.33:8899"></div>
-      <div><label style="margin-bottom:4px">Token (可选)</label><input id="nToken" placeholder="未设置留空即可"></div>
-      <button class="primary" onclick="addNode()">添加节点</button>
-    </div>
   </div>
 
   <div class="card">
     <label>
-      <span>目标列表（单 IP / 多 IP / CIDR / IP:Port，自动平摊给在线节点，Ctrl+Enter 快速开始）</span>
+      <span>目标列表（单 IP / 多 IP / CIDR / IP:Port，自动平摊给在线 Agent，Ctrl+Enter 快速开始）</span>
       <span class="chips">
         <span class="chip" onclick="setPorts('1-65535')">全端口 1-65535</span>
         <span class="chip" onclick="setPorts('443,2053,2083,2087,2096,8443')">CF 常用 TLS 端口</span>
@@ -388,21 +322,23 @@ HTML = r"""<!doctype html>
 <div id="toast" class="toast"></div>
 
 <script>
+const CLUSTER_TOKEN = "__TOKEN__";
 let lastResults = [];
 let lastResultsSig = '';
 let logCursor = 0;
 let timer = null;
+
+document.getElementById('joinCmd').textContent = `curl -sSL "${location.origin}/join.sh?token=${CLUSTER_TOKEN}" | bash`;
 
 function toast(msg){
   const el = document.getElementById('toast');
   el.textContent = msg; el.classList.add('show');
   clearTimeout(toast._t); toast._t = setTimeout(()=>el.classList.remove('show'), 1800);
 }
-function setPorts(v){ document.getElementById('ports').value = v; toast('端口已切换为 ' + v); }
 function copyJoinCmd(){
-  const cmd = `curl -sSL ${location.origin}/join.sh | bash`;
-  copyText(cmd, '已复制一键对接命令，在新服务器 root 下粘贴运行即可');
+  copyText(document.getElementById('joinCmd').textContent, '已复制一键接入命令，在新服务器 root 下执行即可');
 }
+function setPorts(v){ document.getElementById('ports').value = v; toast('端口已切换为 ' + v); }
 function esc(s){ return String(s||'').replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 document.getElementById('targets').addEventListener('keydown', e=>{
   if((e.ctrlKey || e.metaKey) && e.key === 'Enter') startCluster();
@@ -413,55 +349,47 @@ function renderNodes(nodes){
   document.getElementById('totalNodes').textContent = nodes.length;
   document.getElementById('onlineCount').textContent = nodes.filter(n=>n.online).length;
   if(!nodes.length){
-    nb.innerHTML = '<tr><td colspan="6" style="color:var(--mut);text-align:center">暂无节点，请在下方添加 Worker 服务器（如 http://IP:8899）</td></tr>';
+    nb.innerHTML = '<tr><td colspan="6" style="color:var(--mut);text-align:center">暂无在线 Agent，请复制上方一键命令到服务器执行</td></tr>';
     return;
   }
   nb.innerHTML = nodes.map(n=>{
-    const dot = !n.online ? 'dot-off' : (n.busy ? 'dot-busy' : 'dot-ok');
+    const dot = (!n.online || !n.enabled) ? 'dot-off' : (n.busy ? 'dot-busy' : 'dot-ok');
+    const rmBtn = n.online
+      ? `<button class="danger sm" onclick="nodeCmd('${esc(n.id)}','uninstall','${esc(n.name)}')">卸载</button>`
+      : `<button class="ghost sm" onclick="delNode('${esc(n.id)}')">移除</button>`;
     return `<tr>
-      <td>${esc(n.name)}</td>
-      <td>${esc(n.url)}</td>
+      <td><b>${esc(n.name)}</b></td>
+      <td>${esc(n.ip)} (${esc(n.hostname)})</td>
       <td><span class="dot ${dot}"></span>${esc(n.status_text)}</td>
       <td><span class="mini-prog"><span class="mini-bar" style="width:${n.progress||0}%"></span></span>${n.progress||0}% · ${esc(n.stage||'')}</td>
       <td>${n.hits||0}</td>
-      <td>
-        <button class="ghost sm" onclick="toggleNode('${esc(n.id)}')">${n.enabled===false?'启用':'禁用'}</button>
-        <button class="danger sm" onclick="delNode('${esc(n.id)}')">删除</button>
+      <td style="display:flex;gap:6px;flex-wrap:wrap">
+        <button class="ghost sm" onclick="toggleNode('${esc(n.id)}')">${n.enabled?'禁用':'启用'}</button>
+        <button class="ghost sm" ${n.online?'':'disabled'} onclick="nodeCmd('${esc(n.id)}','update','${esc(n.name)}')">更新</button>
+        ${rmBtn}
       </td>
     </tr>`;
   }).join('');
 }
 
-async function refreshNodes(){
-  const res = await fetch('/api/nodes');
+async function nodeCmd(id, type, name){
+  if(type === 'uninstall' && !confirm(`确定要远程卸载节点 [${name}] 吗？将清理其服务和文件！`)) return;
+  const res = await fetch('/api/nodes/command',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id, type})});
   const d = await res.json();
-  renderNodes(d.nodes || []);
-}
-
-async function addNode(){
-  const name = document.getElementById('nName').value.trim();
-  const url = document.getElementById('nUrl').value.trim();
-  const token = document.getElementById('nToken').value.trim();
-  if(!url) return toast('请输入节点地址');
-  const res = await fetch('/api/nodes',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name: name||url, url, token})});
-  const d = await res.json();
-  if(!res.ok) return toast(d.error || '添加失败');
-  document.getElementById('nName').value = '';
-  document.getElementById('nUrl').value = '';
-  document.getElementById('nToken').value = '';
-  toast('节点已添加');
-  refreshNodes();
+  if(!res.ok) return toast(d.error || '操作失败');
+  toast(type === 'uninstall' ? `已下发卸载指令至 ${name}` : `已下发更新指令至 ${name}`);
+  schedulePoll(500);
 }
 
 async function toggleNode(id){
   await fetch('/api/nodes/toggle',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})});
-  refreshNodes();
+  schedulePoll(200);
 }
 
 async function delNode(id){
   await fetch('/api/nodes/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})});
-  toast('节点已删除');
-  refreshNodes();
+  toast('已移除离线记录');
+  schedulePoll(200);
 }
 
 async function startCluster(){
@@ -477,7 +405,7 @@ async function startCluster(){
   })});
   const d = await res.json();
   if(!res.ok) return toast(d.error || '启动失败');
-  toast('已分发任务到 ' + d.dispatched + ' 台节点');
+  toast('已分发任务到 ' + d.dispatched + ' 个 Agent');
   schedulePoll(300);
 }
 
@@ -520,9 +448,9 @@ async function poll(){
     document.getElementById('progBar').style.width = (d.progress || 0) + '%';
     document.getElementById('pctTxt').textContent = (d.progress || 0) + '%';
     document.getElementById('stageTxt').textContent = d.stage || '空闲';
-    nextMs = d.running ? 800 : 3000;
+    nextMs = d.running ? 800 : 1500;
 
-    if(d.nodes && d.nodes.length) renderNodes(d.nodes);
+    renderNodes(d.nodes || []);
 
     if(d.logs && d.logs.length){
       const el = document.getElementById('logs');
@@ -551,7 +479,6 @@ async function poll(){
   schedulePoll(nextMs);
 }
 
-refreshNodes();
 poll();
 </script>
 </body>
@@ -570,16 +497,29 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def check_agent_token(self, parsed_query=""):
+        hdr = self.headers.get("X-Token", "").strip()
+        if hdr == CLUSTER_TOKEN:
+            return True
+        if parsed_query:
+            qs = parse_qs(parsed_query)
+            if qs.get("token", [""])[0].strip() == CLUSTER_TOKEN:
+                return True
+        self.send_json(401, {"error": "invalid cluster token"})
+        return False
+
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path == "/":
-            body = HTML.encode("utf-8")
+            body = HTML.replace("__TOKEN__", CLUSTER_TOKEN).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
         elif parsed.path == "/join.sh":
+            if not self.check_agent_token(parsed.query):
+                return
             host = self.headers.get("Host", f"127.0.0.1:{MASTER_PORT}").strip()
             master_url = f"http://{host}"
             script = f"""#!/usr/bin/env bash
@@ -592,38 +532,46 @@ fi
 
 NODE_NAME="${{1:-$(hostname)}}"
 MASTER_URL="{master_url}"
-REPO_DIR="/opt/proxyip-scanner-src"
+CLUSTER_TOKEN="{CLUSTER_TOKEN}"
+INSTALL_DIR="/opt/proxyip-scanner"
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq git curl masscan python3 >/dev/null
+apt-get install -y -qq curl masscan python3 >/dev/null
 
-if [ -d "${{REPO_DIR}}/.git" ]; then
-  git -C "${{REPO_DIR}}" pull -q origin main
-else
-  rm -rf "${{REPO_DIR}}"
-  git clone -q https://github.com/chinahch/proxy.git "${{REPO_DIR}}"
-fi
+mkdir -p "${{INSTALL_DIR}}/results"
+curl -sSL -H "X-Token: ${{CLUSTER_TOKEN}}" "${{MASTER_URL}}/raw/scan.py" -o "${{INSTALL_DIR}}/scan.py"
+curl -sSL -H "X-Token: ${{CLUSTER_TOKEN}}" "${{MASTER_URL}}/raw/agent.py" -o "${{INSTALL_DIR}}/agent.py"
+chmod +x "${{INSTALL_DIR}}/scan.py" "${{INSTALL_DIR}}/agent.py"
+ln -sf "${{INSTALL_DIR}}/scan.py" /usr/local/bin/proxyip-scan
 
-bash "${{REPO_DIR}}/install.sh"
+cat >/etc/systemd/system/proxyip-agent.service <<EOF
+[Unit]
+Description=ProxyIP Distributed Scanner Agent
+After=network.target
 
-PUB_IP="$(curl -s4 --max-time 5 ifconfig.me || curl -s4 --max-time 5 api.ipify.org || hostname -I | awk '{{print $1}}')"
-PUB_IP="$(echo "$PUB_IP" | tr -d '[:space:]')"
-WORKER_URL="http://${{PUB_IP}}:8899"
+[Service]
+Type=simple
+Environment="MASTER_URL=${{MASTER_URL}}"
+Environment="CLUSTER_TOKEN=${{CLUSTER_TOKEN}}"
+Environment="NODE_NAME=${{NODE_NAME}}"
+ExecStart=/usr/bin/python3 -u ${{INSTALL_DIR}}/agent.py
+Restart=always
+RestartSec=3
 
-if [ "${{NODE_NAME}}" = "$(hostname)" ]; then
-  NODE_NAME="${{NODE_NAME}}-${{PUB_IP}}"
-fi
+[Install]
+WantedBy=multi-user.target
+EOF
 
-curl -sS -X POST "${{MASTER_URL}}/api/nodes" \\
-  -H "Content-Type: application/json" \\
-  -d "{{\\"name\\":\\"${{NODE_NAME}}\\",\\"url\\":\\"${{WORKER_URL}}\\",\\"token\\":\\"\\"}}" >/dev/null
+systemctl daemon-reload
+systemctl enable --now proxyip-agent.service
+systemctl restart proxyip-agent.service
 
 echo ""
-echo "[✓] 新节点部署并对接完成！"
+echo "[✓] ProxyIP Agent 安装并上线完成！"
 echo "    - 节点名称: ${{NODE_NAME}}"
-echo "    - 节点地址: ${{WORKER_URL}}"
 echo "    - 主控面板: ${{MASTER_URL}}"
+echo "    - 服务状态: systemctl status proxyip-agent.service"
 """
             body = script.encode("utf-8")
             self.send_response(200)
@@ -631,14 +579,21 @@ echo "    - 主控面板: ${{MASTER_URL}}"
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-        elif parsed.path == "/api/nodes":
-            nodes = load_nodes()
-            if nodes:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(nodes))) as ex:
-                    probed = list(ex.map(probe_node, nodes))
-            else:
-                probed = []
-            return self.send_json(200, {"nodes": probed})
+        elif parsed.path in ("/raw/scan.py", "/raw/agent.py"):
+            if not self.check_agent_token(parsed.query):
+                return
+            fname = parsed.path.split("/")[-1]
+            fpath = CODE_DIR / fname
+            if not fpath.exists():
+                fpath = DATA_DIR / fname
+            if not fpath.exists():
+                return self.send_json(404, {"error": "file not found"})
+            body = fpath.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif parsed.path == "/api/status":
             qs = parse_qs(parsed.query)
             try:
@@ -646,23 +601,11 @@ echo "    - 主控面板: ${{MASTER_URL}}"
             except ValueError:
                 since = 0
             with STATE["lock"]:
+                recompute_cluster_progress_locked()
                 base = STATE["log_offset"]
                 total_len = base + len(STATE["logs"])
                 rel = max(0, since - base)
                 delta = STATE["logs"][rel:] if rel < len(STATE["logs"]) else []
-                nodes_view = []
-                if STATE["running"] and STATE["active_nodes"]:
-                    for info in STATE["active_nodes"].values():
-                        n = info["node"]
-                        nodes_view.append({
-                            **n,
-                            "online": not bool(info["error"]),
-                            "busy": info["running"],
-                            "status_text": "异常" if info["error"] else ("扫描中" if info["running"] else "已完成"),
-                            "progress": info["progress"],
-                            "stage": info["stage"],
-                            "hits": info["hits"],
-                        })
                 return self.send_json(200, {
                     "running": STATE["running"],
                     "progress": STATE["progress"],
@@ -670,49 +613,86 @@ echo "    - 主控面板: ${{MASTER_URL}}"
                     "logs": delta,
                     "next_since": total_len,
                     "results": STATE["results"],
-                    "nodes": nodes_view,
+                    "nodes": serialize_agents_locked(),
                 })
         else:
             self.send_json(404, {"error": "not found"})
 
     def do_POST(self):
+        parsed = urlparse(self.path)
         ln = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(ln) if ln else b"{}"
         data = json.loads(raw.decode("utf-8"))
 
-        if self.path == "/api/nodes":
-            url = normalize_url(str(data.get("url", "")))
-            if not url:
-                return self.send_json(400, {"error": "节点地址不能为空"})
-            name = str(data.get("name") or url).strip()
-            token = str(data.get("token") or "").strip()
-            nodes = load_nodes()
-            existing = next((n for n in nodes if normalize_url(n.get("url", "")) == url), None)
-            if existing:
-                existing["name"] = name
-                existing["token"] = token
-                existing["enabled"] = True
-            else:
-                nodes.append({"id": uuid.uuid4().hex[:8], "name": name, "url": url, "token": token, "enabled": True})
-            save_nodes(nodes)
+        if parsed.path == "/api/agent/heartbeat":
+            if not self.check_agent_token(parsed.query):
+                return
+            aid = str(data.get("id", "")).strip()
+            if not aid:
+                return self.send_json(400, {"error": "missing agent id"})
+            incoming_logs = data.get("logs") or []
+            cmd_to_send = None
+            with STATE["lock"]:
+                ag = AGENTS.get(aid)
+                if not ag:
+                    ag = {
+                        "id": aid,
+                        "name": str(data.get("name") or aid),
+                        "hostname": str(data.get("hostname") or ""),
+                        "ip": str(data.get("ip") or self.client_address[0]),
+                        "enabled": True,
+                        "pending_cmds": [],
+                    }
+                    AGENTS[aid] = ag
+                else:
+                    ag["name"] = str(data.get("name") or ag["name"])
+                    ag["hostname"] = str(data.get("hostname") or ag["hostname"])
+                    ag["ip"] = str(data.get("ip") or ag["ip"])
+                ag["last_seen"] = time.time()
+                ag["running"] = bool(data.get("running", False))
+                ag["task_id"] = str(data.get("task_id", ""))
+                ag["progress"] = int(data.get("progress", 0))
+                ag["stage"] = str(data.get("stage", "空闲"))
+                ag["results"] = data.get("results") or []
+                if ag["pending_cmds"]:
+                    cmd_to_send = ag["pending_cmds"].pop(0)
+                    if cmd_to_send.get("type") == "uninstall":
+                        AGENTS.pop(aid, None)
+                        STATE["assigned_ids"].discard(aid)
+                recompute_cluster_progress_locked()
+            for line in incoming_logs:
+                append_log(f"[{ag['name']}] {line}")
+            return self.send_json(200, {"ok": True, "command": cmd_to_send})
+
+        if parsed.path == "/api/nodes/command":
+            aid = str(data.get("id", ""))
+            ctype = str(data.get("type", ""))
+            if ctype not in ("update", "uninstall"):
+                return self.send_json(400, {"error": "invalid command type"})
+            with STATE["lock"]:
+                ag = AGENTS.get(aid)
+                if not ag:
+                    return self.send_json(404, {"error": "节点不存在"})
+                ag["pending_cmds"].append({"type": ctype})
+            append_log(f"[*] 已向 [{ag['name']}] 队列下发 {ctype} 指令")
             return self.send_json(200, {"ok": True})
 
-        if self.path == "/api/nodes/toggle":
-            nid = str(data.get("id", ""))
-            nodes = load_nodes()
-            for n in nodes:
-                if n.get("id") == nid:
-                    n["enabled"] = not n.get("enabled", True)
-            save_nodes(nodes)
+        if parsed.path == "/api/nodes/toggle":
+            aid = str(data.get("id", ""))
+            with STATE["lock"]:
+                ag = AGENTS.get(aid)
+                if ag:
+                    ag["enabled"] = not ag.get("enabled", True)
             return self.send_json(200, {"ok": True})
 
-        if self.path == "/api/nodes/delete":
-            nid = str(data.get("id", ""))
-            nodes = [n for n in load_nodes() if n.get("id") != nid]
-            save_nodes(nodes)
+        if parsed.path == "/api/nodes/delete":
+            aid = str(data.get("id", ""))
+            with STATE["lock"]:
+                AGENTS.pop(aid, None)
+                STATE["assigned_ids"].discard(aid)
             return self.send_json(200, {"ok": True})
 
-        if self.path == "/api/start":
+        if parsed.path == "/api/start":
             targets = str(data.get("targets", "")).strip()
             ports = str(data.get("ports", "1-65535")).strip() or "1-65535"
             rate = int(data.get("rate", 10000))
@@ -723,84 +703,56 @@ echo "    - 主控面板: ${{MASTER_URL}}"
             with STATE["lock"]:
                 if STATE["running"]:
                     return self.send_json(409, {"error": "集群扫描任务正在运行"})
+                now = time.time()
+                ready = [
+                    ag for ag in AGENTS.values()
+                    if ag.get("enabled", True) and (now - ag["last_seen"]) <= ONLINE_TTL and not ag["running"]
+                ]
+                if not ready:
+                    return self.send_json(400, {"error": "没有在线且空闲的 Agent 节点"})
 
-            nodes = [n for n in load_nodes() if n.get("enabled", True)]
-            if not nodes:
-                return self.send_json(400, {"error": "没有已启用的节点"})
+                assignments = plan_assignments(targets, ports, ready)
+                if not assignments:
+                    return self.send_json(400, {"error": "未解析到有效目标"})
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(nodes))) as ex:
-                probed = list(ex.map(probe_node, nodes))
-            ready = [p for p in probed if p["online"] and not p["busy"]]
-            if not ready:
-                return self.send_json(400, {"error": "没有在线且空闲的节点（请检查节点状态）"})
-
-            assignments = plan_assignments(targets, ports, ready)
-            if not assignments:
-                return self.send_json(400, {"error": "未解析到有效目标"})
-
-            with STATE["lock"]:
+                task_id = uuid.uuid4().hex[:10]
                 STATE["running"] = True
+                STATE["task_id"] = task_id
                 STATE["stop_flag"] = False
                 STATE["progress"] = 2
-                STATE["stage"] = f"正在向 {len(assignments)} 台节点分发任务..."
-                STATE["logs"] = [f"[*] 开始集群调度：共 {len(assignments)} 台在线空闲节点参与扫描"]
+                STATE["stage"] = f"已下发任务至 {len(assignments)} 个 Agent..."
+                STATE["logs"] = [f"[*] 开始集群调度 (task={task_id})：共 {len(assignments)} 个在线空闲 Agent 参与"]
                 STATE["log_offset"] = 0
                 STATE["results"] = []
-                STATE["active_nodes"] = {}
+                STATE["assigned_ids"] = {ag["id"] for ag, _, _ in assignments}
 
-            def dispatch_one(item):
-                node, n_targets, n_ports = item
-                ok, code, resp = node_request(
-                    node,
-                    "/api/start",
-                    method="POST",
-                    payload={"targets": n_targets, "ports": n_ports, "rate": rate, "concurrency": conc},
-                    timeout=6.0,
-                )
-                return node, n_targets, n_ports, ok, code, resp
-
-            dispatched = 0
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(assignments))) as ex:
-                for node, n_targets, n_ports, ok, code, resp in ex.map(dispatch_one, assignments):
+                for ag, n_targets, n_ports in assignments:
+                    ag["pending_cmds"].append({
+                        "type": "start",
+                        "task_id": task_id,
+                        "targets": n_targets,
+                        "ports": n_ports,
+                        "rate": rate,
+                        "concurrency": conc,
+                    })
                     cnt = len(n_targets.splitlines())
-                    if ok:
-                        dispatched += 1
-                        with STATE["lock"]:
-                            STATE["active_nodes"][node["id"]] = {
-                                "node": node,
-                                "cursor": 0,
-                                "progress": 2,
-                                "stage": "已启动",
-                                "running": True,
-                                "hits": 0,
-                                "error": "",
-                            }
-                        append_log(f"[*] 已派发至 [{node['name']}]: {cnt} 行目标, 端口 {n_ports}")
-                    else:
-                        append_log(f"[!] 派发至 [{node['name']}] 失败 ({code}): {resp.get('error', resp)}")
+                    STATE["logs"].append(f"[*] 排队派发至 [{ag['name']}]: {cnt} 行目标, 端口 {n_ports}")
 
-            if dispatched == 0:
-                with STATE["lock"]:
-                    STATE["running"] = False
-                    STATE["stage"] = "所有节点派发失败"
-                return self.send_json(500, {"error": "所有节点任务派发均失败"})
+            return self.send_json(200, {"ok": True, "dispatched": len(assignments)})
 
-            threading.Thread(target=aggregator_loop, daemon=True).start()
-            return self.send_json(200, {"ok": True, "dispatched": dispatched})
-
-        if self.path == "/api/stop":
+        if parsed.path == "/api/stop":
             with STATE["lock"]:
                 STATE["stop_flag"] = True
-                active = [info["node"] for info in STATE["active_nodes"].values() if info["running"]]
-            if active:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(active))) as ex:
-                    list(ex.map(lambda n: node_request(n, "/api/stop", method="POST", payload={}, timeout=4.0), active))
-            append_log("[!] 已向所有运行中的节点发送停止指令")
+                for aid in STATE["assigned_ids"]:
+                    ag = AGENTS.get(aid)
+                    if ag and ag["running"]:
+                        ag["pending_cmds"].append({"type": "stop", "task_id": STATE["task_id"]})
+            append_log("[!] 已向所有运行中的 Agent 发送停止指令")
             return self.send_json(200, {"ok": True})
 
         self.send_json(404, {"error": "not found"})
 
 
 if __name__ == "__main__":
-    print(f"[*] ProxyIP Master 集群面板启动在 0.0.0.0:{MASTER_PORT} (节点配置: {NODES_FILE})", flush=True)
+    print(f"[*] ProxyIP Agent 集群主控启动在 0.0.0.0:{MASTER_PORT} (Token: {CLUSTER_TOKEN})", flush=True)
     ThreadingHTTPServer(("0.0.0.0", MASTER_PORT), Handler).serve_forever()
