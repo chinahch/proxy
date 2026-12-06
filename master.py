@@ -380,7 +380,7 @@ let lastResultsSig = '';
 let logCursor = 0;
 let timer = null;
 
-document.getElementById('joinCmd').textContent = `curl -sSL "${location.origin}/join.sh?token=${CLUSTER_TOKEN}" | bash`;
+document.getElementById('joinCmd').textContent = `curl -sSL "${location.origin}/join.sh?token=${CLUSTER_TOKEN}" | bash -s -- 节点名称`;
 
 function toast(msg){
   const el = document.getElementById('toast');
