@@ -350,7 +350,7 @@ def raise_nofile_limit(target: int = 65535) -> int:
         return 1024
 
 
-async def scan_v6_ports(v6_ips, ports_str: str, conc: int = 1200, timeout: float = 0.45):
+async def scan_v6_ports(v6_ips, ports_str: str, conc: int = 1200, timeout: float = 0.45, label: str = "IPv6"):
     nofile = raise_nofile_limit(65535)
     conc = max(200, min(conc, max(200, nofile - 128)))
     ports = []
@@ -395,7 +395,7 @@ async def scan_v6_ports(v6_ips, ports_str: str, conc: int = 1200, timeout: float
                 pct = int(done * 100 / total)
                 elapsed = max(0.01, time.monotonic() - t0)
                 eta = fmt_eta((total - done) * elapsed / done)
-                print(f"PROGRESS:1:{pct}:Stage 1 IPv6扫描 {done}/{total} (还剩 {total - done} 个) · 开放 {len(found)} · 预计剩余 {eta}", flush=True)
+                print(f"PROGRESS:1:{pct}:Stage 1 {label}扫描 {done}/{total} (还剩 {total - done} 个) · 开放 {len(found)} · 预计剩余 {eta}", flush=True)
 
     workers = [asyncio.create_task(worker()) for _ in range(min(conc, total))]
     await asyncio.gather(*workers, return_exceptions=True)
@@ -453,7 +453,7 @@ def main():
                     if net.num_addresses <= 4096:
                         v4_ips.extend(str(h) for h in (net.hosts() if net.num_addresses > 2 else [net.network_address]))
                 if v4_ips:
-                    open_pairs.extend(asyncio.run(scan_v6_ports(v4_ips, args.ports)))
+                    open_pairs.extend(asyncio.run(scan_v6_ports(v4_ips, args.ports, label="TCP")))
 
     if v6_ips:
         if small_ports is not None:

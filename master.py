@@ -611,7 +611,7 @@ if command -v apt-get >/dev/null 2>&1; then
   apt-get install -y -qq curl masscan python3 >/dev/null
   apt-get install -y -qq libpcap0.8 >/dev/null 2>&1 || apt-get install -y -qq libpcap0.8t64 >/dev/null 2>&1 || apt-get install -y -qq libpcap-dev >/dev/null 2>&1 || true
 elif command -v apk >/dev/null 2>&1; then
-  apk add --no-cache bash curl masscan libpcap python3 >/dev/null
+  apk add --no-cache bash curl masscan libpcap libpcap-dev python3 >/dev/null
 elif command -v dnf >/dev/null 2>&1; then
   dnf install -y -q curl masscan libpcap python3 >/dev/null
 elif command -v yum >/dev/null 2>&1; then
