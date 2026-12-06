@@ -183,16 +183,19 @@ def do_uninstall():
                 STATE["proc"].terminate()
             except Exception:
                 pass
-    cleanup = (
-        "sleep 1; "
-        "systemctl disable --now proxyip-agent.service >/dev/null 2>&1 || true; "
-        "systemctl disable --now proxyip-web.service >/dev/null 2>&1 || true; "
-        "rm -f /etc/systemd/system/proxyip-agent.service /etc/systemd/system/proxyip-web.service /usr/local/bin/proxyip-scan; "
-        "systemctl daemon-reload >/dev/null 2>&1 || true; "
-        "rm -rf /opt/proxyip-scanner /opt/proxyip-scanner-src"
-    )
-    subprocess.Popen(["bash", "-c", cleanup])
-    sys.exit(0)
+    if shutil.which("systemctl"):
+        subprocess.run(["systemctl", "disable", "proxyip-agent.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["systemctl", "disable", "proxyip-web.service"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for f in ("/etc/systemd/system/proxyip-agent.service", "/etc/systemd/system/proxyip-web.service", "/usr/local/bin/proxyip-scan"):
+        try:
+            os.remove(f)
+        except FileNotFoundError:
+            pass
+    if shutil.which("systemctl"):
+        subprocess.run(["systemctl", "daemon-reload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    shutil.rmtree("/opt/proxyip-scanner", ignore_errors=True)
+    shutil.rmtree("/opt/proxyip-scanner-src", ignore_errors=True)
+    os._exit(0)
 
 
 def main():
