@@ -227,14 +227,26 @@ def sanitize_batch_name(name: str) -> str:
     return cleaned.strip(". ") or time.strftime("scan_%Y%m%d_%H%M%S")
 
 
-def format_txt_line(r: dict) -> str:
-    tcp_str = f"{r['tcp_ms']} ms" if r.get("tcp_ms") is not None else "-"
-    lat_str = f"{r.get('latency_ms', '-')} ms"
-    region = f"{r.get('colo', '')} {r.get('asn', '')}".strip()
-    parts = [r.get("target", ""), tcp_str, lat_str, r.get("exit_ip", "")]
-    if region:
-        parts.append(region)
-    return " | ".join(p for p in parts if p)
+def format_txt_lines(results: list) -> list:
+    if not results:
+        return []
+    rows = []
+    for r in results:
+        tcp_str = f"{r['tcp_ms']} ms" if r.get("tcp_ms") is not None else "-"
+        lat_str = f"{r.get('latency_ms', '-')} ms"
+        region = f"{r.get('colo', '')} {r.get('asn', '')}".strip()
+        rows.append((r.get("target", ""), tcp_str, lat_str, r.get("exit_ip", ""), region))
+    w0 = max(len(x[0]) for x in rows)
+    w1 = max(len(x[1]) for x in rows)
+    w2 = max(len(x[2]) for x in rows)
+    w3 = max(len(x[3]) for x in rows)
+    out = []
+    for t, tcp, lat, ex, reg in rows:
+        line = f"{t:<{w0}} | {tcp:>{w1}} | {lat:>{w2}} | {ex:<{w3}}"
+        if reg:
+            line += f" | {reg}"
+        out.append(line)
+    return out
 
 
 def save_cluster_results_locked():
@@ -246,7 +258,7 @@ def save_cluster_results_locked():
     json_path = RESULTS_DIR / f"{name}.json"
     tmp_txt = RESULTS_DIR / f".{name}.txt.tmp"
     tmp_json = RESULTS_DIR / f".{name}.json.tmp"
-    lines = [format_txt_line(r) for r in STATE["results"]]
+    lines = format_txt_lines(STATE["results"])
     tmp_txt.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
     tmp_json.write_text(json.dumps(STATE["results"], ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp_txt, txt_path)
@@ -554,11 +566,21 @@ function copyValid(){
 function exportTxt(){
   if(!lastResults.length) return toast('暂无有效结果');
   const bn = document.getElementById('batchName').value.trim();
-  const lines = lastResults.map(x=>{
-    const tcpStr = x.tcp_ms != null ? x.tcp_ms + ' ms' : '-';
-    const latStr = (x.latency_ms != null ? x.latency_ms : '-') + ' ms';
-    const region = ((x.colo||'') + ' ' + (x.asn||'')).trim();
-    return [x.target, tcpStr, latStr, x.exit_ip, region].filter(Boolean).join(' | ');
+  const rows = lastResults.map(x=>[
+    x.target || '',
+    x.tcp_ms != null ? x.tcp_ms + ' ms' : '-',
+    (x.latency_ms != null ? x.latency_ms : '-') + ' ms',
+    x.exit_ip || '',
+    ((x.colo||'') + ' ' + (x.asn||'')).trim()
+  ]);
+  const w0 = Math.max(...rows.map(r=>r[0].length));
+  const w1 = Math.max(...rows.map(r=>r[1].length));
+  const w2 = Math.max(...rows.map(r=>r[2].length));
+  const w3 = Math.max(...rows.map(r=>r[3].length));
+  const lines = rows.map(r=>{
+    let s = `${r[0].padEnd(w0)} | ${r[1].padStart(w1)} | ${r[2].padStart(w2)} | ${r[3].padEnd(w3)}`;
+    if(r[4]) s += ` | ${r[4]}`;
+    return s;
   });
   const blob = new Blob([lines.join('\n') + '\n'], {type:'text/plain'});
   const a = document.createElement('a');
