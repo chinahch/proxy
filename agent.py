@@ -169,7 +169,7 @@ def post_heartbeat(agent_id: str, local_ip: str, has_v6: bool):
         return json.loads(resp.read().decode("utf-8"))
 
 
-def do_update():
+def do_update(agent_id: str, local_ip: str, has_v6: bool):
     append_log("[*] 收到主控更新指令，正在拉取最新 scan.py 与 agent.py...")
     headers = {"X-Token": CLUSTER_TOKEN} if CLUSTER_TOKEN else {}
     for fname, dest in [("scan.py", SCAN_SCRIPT), ("agent.py", AGENT_SCRIPT)]:
@@ -181,6 +181,10 @@ def do_update():
         os.replace(tmp, dest)
         os.chmod(dest, 0o755)
     append_log("[✓] 更新完成，正在重启 Agent...")
+    try:
+        post_heartbeat(agent_id, local_ip, has_v6)
+    except Exception:
+        pass
     if shutil.which("systemctl") and os.path.exists("/etc/systemd/system/proxyip-agent.service"):
         subprocess.Popen(["systemctl", "restart", "proxyip-agent.service"])
     else:
@@ -214,6 +218,7 @@ def main():
     local_ip = get_local_ip()
     has_v6 = check_has_v6()
     print(f"[*] ProxyIP Agent 启动: id={agent_id} name={NODE_NAME} v6={has_v6} master={MASTER_URL}", flush=True)
+    append_log(f"[*] Agent 已上线 ({local_ip}, IPv6={'支持' if has_v6 else '不支持'})")
 
     while True:
         try:
@@ -248,7 +253,7 @@ def main():
                             STATE["stage"] = "已停止"
                             STATE["logs"].append("[!] 收到主控停止指令")
                 elif ctype == "update":
-                    do_update()
+                    do_update(agent_id, local_ip, has_v6)
                 elif ctype == "uninstall":
                     do_uninstall()
         except Exception as e:
