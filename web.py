@@ -23,6 +23,8 @@ STATE = {
     "out_file": "/opt/proxyip-scanner/results/latest_valid.txt",
 }
 
+AUTH_TOKEN = os.environ.get("PROXYIP_TOKEN", "").strip()
+
 HTML = r"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -309,6 +311,19 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def check_auth(self, parsed_query=""):
+        if not AUTH_TOKEN:
+            return True
+        hdr = self.headers.get("X-Token", "").strip()
+        if hdr == AUTH_TOKEN:
+            return True
+        if parsed_query:
+            qs = parse_qs(parsed_query)
+            if qs.get("token", [""])[0].strip() == AUTH_TOKEN:
+                return True
+        self.send_json(401, {"error": "unauthorized"})
+        return False
+
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path == "/":
@@ -319,6 +334,8 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         elif parsed.path == "/api/status":
+            if not self.check_auth(parsed.query):
+                return
             qs = parse_qs(parsed.query)
             try:
                 since = max(0, int(qs.get("since", ["0"])[0]))
@@ -354,6 +371,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(404, {"error": "not found"})
 
     def do_POST(self):
+        parsed = urlparse(self.path)
+        if not self.check_auth(parsed.query):
+            return
         ln = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(ln) if ln else b"{}"
         if self.path == "/api/start":

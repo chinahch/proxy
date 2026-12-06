@@ -1,0 +1,12 @@
+[Unit]
+Description=ProxyIP Distributed Cluster Master Panel
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/proxyip-scanner/master.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
