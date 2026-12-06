@@ -228,8 +228,10 @@ def sanitize_batch_name(name: str) -> str:
 
 
 def format_txt_line(r: dict) -> str:
+    tcp_str = f"{r['tcp_ms']} ms" if r.get("tcp_ms") is not None else "-"
+    lat_str = f"{r.get('latency_ms', '-')} ms"
     region = f"{r.get('colo', '')} {r.get('asn', '')}".strip()
-    parts = [r.get("target", ""), r.get("exit_ip", "")]
+    parts = [r.get("target", ""), tcp_str, lat_str, r.get("exit_ip", "")]
     if region:
         parts.append(region)
     return " | ".join(p for p in parts if p)
@@ -553,8 +555,10 @@ function exportTxt(){
   if(!lastResults.length) return toast('暂无有效结果');
   const bn = document.getElementById('batchName').value.trim();
   const lines = lastResults.map(x=>{
+    const tcpStr = x.tcp_ms != null ? x.tcp_ms + ' ms' : '-';
+    const latStr = (x.latency_ms != null ? x.latency_ms : '-') + ' ms';
     const region = ((x.colo||'') + ' ' + (x.asn||'')).trim();
-    return [x.target, x.exit_ip, region].filter(Boolean).join(' | ');
+    return [x.target, tcpStr, latStr, x.exit_ip, region].filter(Boolean).join(' | ');
   });
   const blob = new Blob([lines.join('\n') + '\n'], {type:'text/plain'});
   const a = document.createElement('a');
