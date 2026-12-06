@@ -247,7 +247,10 @@ def recompute_cluster_progress_locked():
                 if prev is None or item.get("latency_ms", 999999) < prev.get("latency_ms", 999999):
                     merged[t] = {**item, "node": ag["name"]}
 
-    STATE["results"] = sorted(merged.values(), key=lambda x: x.get("latency_ms", 999999))
+    STATE["results"] = sorted(
+        merged.values(),
+        key=lambda x: (x.get("tcp_ms") if x.get("tcp_ms") is not None else x.get("latency_ms", 999999), x.get("latency_ms", 999999)),
+    )
     avg_prog = int(prog_sum / max(1, len(assigned)))
     if still_running:
         active_cnt = sum(1 for ag in assigned if ag["running"] and (now - ag["last_seen"]) <= ONLINE_TTL)
@@ -366,7 +369,7 @@ HTML = r"""<!doctype html>
   <div class="card">
     <label><span>集群汇总有效 ProxyIP (<b id="hitCount">0</b>) — 已自动去重并按延迟排序</span><span style="font-size:12px">点击任意行可复制 IP:Port</span></label>
     <table>
-      <thead><tr><th>IP:Port</th><th>延迟</th><th>出口 IP</th><th>地区 / ASN</th><th>来源节点</th></tr></thead>
+      <thead><tr><th>IP:Port</th><th>TCPing 延迟</th><th>代理耗时</th><th>出口 IP</th><th>地区 / ASN</th><th>来源节点</th></tr></thead>
       <tbody id="tbody"></tbody>
     </table>
   </div>
@@ -546,7 +549,7 @@ async function poll(){
         const tr = document.createElement('tr');
         tr.className = 'copyable';
         tr.onclick = ()=>copyText(r.target, '已复制 ' + r.target);
-        tr.innerHTML = `<td><b>${esc(r.target)}</b></td><td>${r.latency_ms} ms</td><td>${esc(r.exit_ip)}</td><td>${esc((r.colo||'') + ' ' + (r.asn||''))}</td><td>${esc(r.node||'')}</td>`;
+        tr.innerHTML = `<td><b>${esc(r.target)}</b></td><td>${r.tcp_ms != null ? r.tcp_ms + ' ms' : '-'}</td><td>${r.latency_ms} ms</td><td>${esc(r.exit_ip)}</td><td>${esc((r.colo||'') + ' ' + (r.asn||''))}</td><td>${esc(r.node||'')}</td>`;
         tb.appendChild(tr);
       }
     }

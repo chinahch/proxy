@@ -60,7 +60,12 @@ async def check_one(ip: str, port: int, timeout: float, ssl_ctx: ssl.SSLContext,
         writer = None
         try:
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(ip, port, ssl=ssl_ctx, server_hostname=PROBE_HOST),
+                asyncio.open_connection(ip, port),
+                timeout=timeout,
+            )
+            tcp_ms = int((time.monotonic() - t0) * 1000)
+            await asyncio.wait_for(
+                writer.start_tls(ssl_ctx, server_hostname=PROBE_HOST),
                 timeout=timeout,
             )
             t_tls = int((time.monotonic() - t0) * 1000)
@@ -99,6 +104,7 @@ async def check_one(ip: str, port: int, timeout: float, ssl_ctx: ssl.SSLContext,
                 "target": format_target(ip, port),
                 "ip": ip,
                 "port": port,
+                "tcp_ms": tcp_ms,
                 "latency_ms": total_ms,
                 "tls_ms": t_tls,
                 "exit_ip": exit_ip,
@@ -326,7 +332,7 @@ async def verify_all(pairs, concurrency: int, timeout: float, out_path: Path):
             valid.append(res)
             save_results(out_path, valid)
             print(
-                f"[+] VALID {res['target']:<22} {res['latency_ms']:>4}ms  exit={res['exit_ip']}  {res['colo']} {res['asn']}",
+                f"[+] VALID {res['target']:<22} tcp={res.get('tcp_ms', '-')}ms total={res['latency_ms']}ms  exit={res['exit_ip']}  {res['colo']} {res['asn']}",
                 flush=True,
             )
         if done % max(1, min(10, total // 20 or 1)) == 0 or done == total:
