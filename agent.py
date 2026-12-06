@@ -171,6 +171,11 @@ def post_heartbeat(agent_id: str, local_ip: str, has_v6: bool):
 
 def do_update(agent_id: str, local_ip: str, has_v6: bool):
     append_log("[*] 收到主控更新指令，正在拉取最新 scan.py 与 agent.py...")
+    if shutil.which("apt-get"):
+        subprocess.run(
+            ["bash", "-c", "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libpcap0.8 >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libpcap0.8t64 >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libpcap-dev >/dev/null 2>&1 || true"],
+            timeout=30,
+        )
     headers = {"X-Token": CLUSTER_TOKEN} if CLUSTER_TOKEN else {}
     for fname, dest in [("scan.py", SCAN_SCRIPT), ("agent.py", AGENT_SCRIPT)]:
         req = urllib.request.Request(f"{MASTER_URL}/raw/{fname}", headers=headers)

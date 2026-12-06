@@ -226,6 +226,7 @@ def run_masscan(targets, ports: str, rate: int, wait_sec: int = 2):
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
         buf = bytearray()
         last_pct = -1
+        other_lines = []
         while True:
             ch = proc.stdout.read(1)
             if not ch:
@@ -233,7 +234,9 @@ def run_masscan(targets, ports: str, rate: int, wait_sec: int = 2):
             if ch in (b"\r", b"\n"):
                 line = buf.decode("utf-8", errors="ignore").strip()
                 buf.clear()
-                if line and ("rate:" in line or "found=" in line):
+                if not line:
+                    continue
+                if "rate:" in line or "found=" in line:
                     m = re.search(r"(\d+\.\d+)%\s+done", line)
                     if m:
                         pct_f = float(m.group(1))
@@ -250,10 +253,14 @@ def run_masscan(targets, ports: str, rate: int, wait_sec: int = 2):
                             print(f"PROGRESS:1:{pct}:{msg}", flush=True)
                     else:
                         print(f"    {line}", flush=True)
+                else:
+                    other_lines.append(line)
             else:
                 buf.extend(ch)
         rc = proc.wait()
         if rc != 0:
+            for ol in other_lines[-10:]:
+                print(f"[!] masscan: {ol}", flush=True)
             raise RuntimeError(f"masscan 退出码 {rc}")
 
         pairs = []

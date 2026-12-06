@@ -9,6 +9,7 @@ fi
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq curl masscan python3 >/dev/null
+apt-get install -y -qq libpcap0.8 >/dev/null 2>&1 || apt-get install -y -qq libpcap0.8t64 >/dev/null 2>&1 || apt-get install -y -qq libpcap-dev >/dev/null 2>&1 || true
 
 INSTALL_DIR="/opt/proxyip-scanner"
 mkdir -p "${INSTALL_DIR}/results"

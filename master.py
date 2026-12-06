@@ -580,6 +580,7 @@ INSTALL_DIR="/opt/proxyip-scanner"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq curl masscan python3 >/dev/null
+apt-get install -y -qq libpcap0.8 >/dev/null 2>&1 || apt-get install -y -qq libpcap0.8t64 >/dev/null 2>&1 || apt-get install -y -qq libpcap-dev >/dev/null 2>&1 || true
 
 mkdir -p "${{INSTALL_DIR}}/results"
 curl -sSL -H "X-Token: ${{CLUSTER_TOKEN}}" "${{MASTER_URL}}/raw/scan.py" -o "${{INSTALL_DIR}}/scan.py"
