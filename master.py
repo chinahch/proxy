@@ -330,7 +330,10 @@ HTML = r"""<!doctype html>
   <div class="card">
     <label>
       <span>检测节点服务器 (<b id="onlineCount">0</b>/<b id="totalNodes">0</b> 在线) — 任务会自动按节点数平摊拆分</span>
-      <span class="chips"><span class="chip" onclick="refreshNodes()">刷新节点状态</span></span>
+      <span class="chips">
+        <span class="chip" onclick="copyJoinCmd()">复制新服务器一键对接命令</span>
+        <span class="chip" onclick="refreshNodes()">刷新节点状态</span>
+      </span>
     </label>
     <table>
       <thead><tr><th>节点名称</th><th>节点地址</th><th>状态</th><th>进度 / 阶段</th><th>命中</th><th>操作</th></tr></thead>
@@ -396,6 +399,10 @@ function toast(msg){
   clearTimeout(toast._t); toast._t = setTimeout(()=>el.classList.remove('show'), 1800);
 }
 function setPorts(v){ document.getElementById('ports').value = v; toast('端口已切换为 ' + v); }
+function copyJoinCmd(){
+  const cmd = `curl -sSL ${location.origin}/join.sh | bash`;
+  copyText(cmd, '已复制一键对接命令，在新服务器 root 下粘贴运行即可');
+}
 function esc(s){ return String(s||'').replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 document.getElementById('targets').addEventListener('keydown', e=>{
   if((e.ctrlKey || e.metaKey) && e.key === 'Enter') startCluster();
@@ -572,6 +579,58 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif parsed.path == "/join.sh":
+            host = self.headers.get("Host", f"127.0.0.1:{MASTER_PORT}").strip()
+            master_url = f"http://{host}"
+            script = f"""#!/usr/bin/env bash
+set -euo pipefail
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "请使用 root 权限运行 (sudo bash)"
+  exit 1
+fi
+
+NODE_NAME="${{1:-$(hostname)}}"
+MASTER_URL="{master_url}"
+REPO_DIR="/opt/proxyip-scanner-src"
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+apt-get install -y -qq git curl masscan python3 >/dev/null
+
+if [ -d "${{REPO_DIR}}/.git" ]; then
+  git -C "${{REPO_DIR}}" pull -q origin main
+else
+  rm -rf "${{REPO_DIR}}"
+  git clone -q https://github.com/chinahch/proxy.git "${{REPO_DIR}}"
+fi
+
+bash "${{REPO_DIR}}/install.sh"
+
+PUB_IP="$(curl -s4 --max-time 5 ifconfig.me || curl -s4 --max-time 5 api.ipify.org || hostname -I | awk '{{print $1}}')"
+PUB_IP="$(echo "$PUB_IP" | tr -d '[:space:]')"
+WORKER_URL="http://${{PUB_IP}}:8899"
+
+if [ "${{NODE_NAME}}" = "$(hostname)" ]; then
+  NODE_NAME="${{NODE_NAME}}-${{PUB_IP}}"
+fi
+
+curl -sS -X POST "${{MASTER_URL}}/api/nodes" \\
+  -H "Content-Type: application/json" \\
+  -d "{{\\"name\\":\\"${{NODE_NAME}}\\",\\"url\\":\\"${{WORKER_URL}}\\",\\"token\\":\\"\\"}}" >/dev/null
+
+echo ""
+echo "[✓] 新节点部署并对接完成！"
+echo "    - 节点名称: ${{NODE_NAME}}"
+echo "    - 节点地址: ${{WORKER_URL}}"
+echo "    - 主控面板: ${{MASTER_URL}}"
+"""
+            body = script.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif parsed.path == "/api/nodes":
             nodes = load_nodes()
             if nodes:
@@ -628,7 +687,13 @@ class Handler(BaseHTTPRequestHandler):
             name = str(data.get("name") or url).strip()
             token = str(data.get("token") or "").strip()
             nodes = load_nodes()
-            nodes.append({"id": uuid.uuid4().hex[:8], "name": name, "url": url, "token": token, "enabled": True})
+            existing = next((n for n in nodes if normalize_url(n.get("url", "")) == url), None)
+            if existing:
+                existing["name"] = name
+                existing["token"] = token
+                existing["enabled"] = True
+            else:
+                nodes.append({"id": uuid.uuid4().hex[:8], "name": name, "url": url, "token": token, "enabled": True})
             save_nodes(nodes)
             return self.send_json(200, {"ok": True})
 
