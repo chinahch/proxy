@@ -117,21 +117,63 @@ def split_ports_for_workers(ports_str: str, worker_count: int):
     return [s]
 
 
+def is_v6_target(s: str) -> bool:
+    if s.startswith("["):
+        return True
+    try:
+        return ipaddress.ip_network(s, strict=False).version == 6
+    except ValueError:
+        if ":" in s:
+            host, _ = s.rsplit(":", 1)
+            try:
+                return ipaddress.ip_address(host).version == 6
+            except ValueError:
+                pass
+    return False
+
+
 def plan_assignments(targets_text: str, ports_str: str, ready_agents: list):
     raw_items = parse_target_lines(targets_text)
     if not raw_items or not ready_agents:
         return []
+
+    v6_items = [x for x in raw_items if is_v6_target(x)]
+    other_items = [x for x in raw_items if not is_v6_target(x)]
+    v6_agents = [a for a in ready_agents if a.get("has_v6", True)] or ready_agents
+
+    # Pure IPv6 batch: use v6-capable agents (and split ports if fewer targets than v6 agents)
+    if v6_items and not other_items:
+        items = split_cidrs_for_workers(v6_items, len(v6_agents))
+        if len(items) >= len(v6_agents):
+            buckets = [[] for _ in range(len(v6_agents))]
+            for idx, item in enumerate(items):
+                buckets[idx % len(v6_agents)].append(item)
+            return [(v6_agents[i], "\n".join(buckets[i]), ports_str) for i in range(len(v6_agents)) if buckets[i]]
+        port_chunks = split_ports_for_workers(ports_str, len(v6_agents))
+        if len(port_chunks) > 1:
+            all_v6 = "\n".join(items)
+            return [(v6_agents[i], all_v6, port_chunks[i]) for i in range(len(port_chunks))]
+        return [(v6_agents[i], items[i], ports_str) for i in range(len(items))]
+
+    # Mixed or IPv4-only batch
     n = len(ready_agents)
     items = split_cidrs_for_workers(raw_items, n)
-
     if len(items) >= n:
-        buckets = [[] for _ in range(n)]
-        for idx, item in enumerate(items):
-            buckets[idx % n].append(item)
-        return [(ready_agents[i], "\n".join(buckets[i]), ports_str) for i in range(n) if buckets[i]]
+        buckets = {a["id"]: [] for a in ready_agents}
+        for idx, item in enumerate(other_items):
+            buckets[ready_agents[idx % n]["id"]].append(item)
+        for idx, item in enumerate(v6_items):
+            buckets[v6_agents[idx % len(v6_agents)]["id"]].append(item)
+        # If CIDR splitting expanded items, fallback to even spread
+        if len(items) > len(raw_items):
+            buckets = {a["id"]: [] for a in ready_agents}
+            for idx, item in enumerate(items):
+                pool = v6_agents if is_v6_target(item) else ready_agents
+                buckets[pool[idx % len(pool)]["id"]].append(item)
+        return [(a, "\n".join(buckets[a["id"]]), ports_str) for a in ready_agents if buckets[a["id"]]]
 
     port_chunks = split_ports_for_workers(ports_str, n)
-    if len(port_chunks) > 1:
+    if len(port_chunks) > 1 and not v6_items:
         all_targets = "\n".join(items)
         return [(ready_agents[i], all_targets, port_chunks[i]) for i in range(len(port_chunks))]
 
@@ -552,6 +594,7 @@ After=network.target
 
 [Service]
 Type=simple
+LimitNOFILE=65535
 Environment="MASTER_URL=${{MASTER_URL}}"
 Environment="CLUSTER_TOKEN=${{CLUSTER_TOKEN}}"
 Environment="NODE_NAME=${{NODE_NAME}}"
@@ -640,6 +683,7 @@ echo "    - 服务状态: systemctl status proxyip-agent.service"
                         "name": str(data.get("name") or aid),
                         "hostname": str(data.get("hostname") or ""),
                         "ip": str(data.get("ip") or self.client_address[0]),
+                        "has_v6": bool(data.get("has_v6", True)),
                         "enabled": True,
                         "pending_cmds": [],
                     }
@@ -648,6 +692,8 @@ echo "    - 服务状态: systemctl status proxyip-agent.service"
                     ag["name"] = str(data.get("name") or ag["name"])
                     ag["hostname"] = str(data.get("hostname") or ag["hostname"])
                     ag["ip"] = str(data.get("ip") or ag["ip"])
+                    if "has_v6" in data:
+                        ag["has_v6"] = bool(data["has_v6"])
                 ag["last_seen"] = time.time()
                 ag["running"] = bool(data.get("running", False))
                 ag["task_id"] = str(data.get("task_id", ""))

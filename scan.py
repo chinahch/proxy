@@ -313,23 +313,22 @@ async def verify_all(pairs, concurrency: int, timeout: float, out_path: Path):
     return sorted(valid, key=lambda x: x["latency_ms"])
 
 
-async def tcp_probe_v6(ip: str, port: int, timeout: float, sem: asyncio.Semaphore):
-    async with sem:
-        writer = None
-        try:
-            _, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout=timeout)
-            return (ip, port)
-        except Exception:
-            return None
-        finally:
-            if writer is not None:
-                try:
-                    writer.close()
-                except Exception:
-                    pass
+def raise_nofile_limit(target: int = 65535) -> int:
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        new_soft = min(target, hard) if hard > 0 else target
+        if new_soft > soft:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (new_soft, hard))
+            return new_soft
+        return soft
+    except Exception:
+        return 1024
 
 
-async def scan_v6_ports(v6_ips, ports_str: str, conc: int = 400, timeout: float = 0.8):
+async def scan_v6_ports(v6_ips, ports_str: str, conc: int = 1200, timeout: float = 0.45):
+    nofile = raise_nofile_limit(65535)
+    conc = max(200, min(conc, max(200, nofile - 128)))
     ports = []
     for part in ports_str.split(","):
         part = part.strip()
@@ -339,19 +338,43 @@ async def scan_v6_ports(v6_ips, ports_str: str, conc: int = 400, timeout: float 
                 ports.extend(range(int(a.strip()), int(b.strip()) + 1))
         elif part.isdigit():
             ports.append(int(part))
-    sem = asyncio.Semaphore(conc)
-    tasks = [asyncio.create_task(tcp_probe_v6(ip, p, timeout, sem)) for ip in v6_ips for p in ports]
+    total = len(v6_ips) * len(ports)
+    if total == 0:
+        return []
+    pair_iter = ((ip, p) for ip in v6_ips for p in ports)
     found = []
     done = 0
-    total = len(tasks)
-    for coro in asyncio.as_completed(tasks):
-        res = await coro
-        done += 1
-        if res:
-            found.append(res)
-        if done % max(1, min(1000, total // 20 or 1)) == 0 or done == total:
-            pct = int(done * 100 / total)
-            print(f"PROGRESS:1:{pct}:Stage 1 IPv6扫描 {done}/{total} (还剩 {total - done} 个) · 开放 {len(found)}", flush=True)
+    step_report = max(1, min(1000, total // 40 or 1))
+    t0 = time.monotonic()
+
+    async def worker():
+        nonlocal done
+        while True:
+            try:
+                ip, p = next(pair_iter)
+            except StopIteration:
+                return
+            writer = None
+            try:
+                _, writer = await asyncio.wait_for(asyncio.open_connection(ip, p), timeout=timeout)
+                found.append((ip, p))
+            except Exception:
+                pass
+            finally:
+                if writer is not None:
+                    try:
+                        writer.close()
+                    except Exception:
+                        pass
+            done += 1
+            if done % step_report == 0 or done == total:
+                pct = int(done * 100 / total)
+                elapsed = max(0.01, time.monotonic() - t0)
+                eta = fmt_eta((total - done) * elapsed / done)
+                print(f"PROGRESS:1:{pct}:Stage 1 IPv6扫描 {done}/{total} (还剩 {total - done} 个) · 开放 {len(found)} · 预计剩余 {eta}", flush=True)
+
+    workers = [asyncio.create_task(worker()) for _ in range(min(conc, total))]
+    await asyncio.gather(*workers, return_exceptions=True)
     return found
 
 

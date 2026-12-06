@@ -57,6 +57,16 @@ def get_local_ip() -> str:
         return "127.0.0.1"
 
 
+def check_has_v6() -> bool:
+    try:
+        s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        s.connect(("2606:4700:4700::1111", 53))
+        s.close()
+        return True
+    except Exception:
+        return False
+
+
 def append_log(line: str):
     with STATE["lock"]:
         if line.startswith("PROGRESS:"):
@@ -127,7 +137,7 @@ def run_scan_job(task_id: str, targets: str, ports: str, rate: int, concurrency:
                 STATE["stage"] = "扫描完成"
 
 
-def post_heartbeat(agent_id: str, local_ip: str):
+def post_heartbeat(agent_id: str, local_ip: str, has_v6: bool):
     with STATE["lock"]:
         logs_to_send = list(STATE["logs"])
         STATE["logs"].clear()
@@ -142,6 +152,7 @@ def post_heartbeat(agent_id: str, local_ip: str):
         "name": NODE_NAME,
         "hostname": socket.gethostname(),
         "ip": local_ip,
+        "has_v6": has_v6,
         "running": running,
         "task_id": task_id,
         "progress": progress,
@@ -201,11 +212,12 @@ def do_uninstall():
 def main():
     agent_id = get_agent_id()
     local_ip = get_local_ip()
-    print(f"[*] ProxyIP Agent 启动: id={agent_id} name={NODE_NAME} master={MASTER_URL}", flush=True)
+    has_v6 = check_has_v6()
+    print(f"[*] ProxyIP Agent 启动: id={agent_id} name={NODE_NAME} v6={has_v6} master={MASTER_URL}", flush=True)
 
     while True:
         try:
-            resp = post_heartbeat(agent_id, local_ip)
+            resp = post_heartbeat(agent_id, local_ip, has_v6)
             cmd = resp.get("command")
             if cmd:
                 ctype = cmd.get("type")
