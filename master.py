@@ -210,6 +210,11 @@ def serialize_agents_locked():
             "stage": ag["stage"] if online else "连接超时",
             "hits": len(ag.get("results") or []),
         })
+    out.sort(key=lambda x: (
+        0 if x["online"] else 1,
+        0 if ("主节点" in x["name"] or x["ip"] == "127.0.0.1") else 1,
+        x["name"].lower(),
+    ))
     return out
 
 
