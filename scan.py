@@ -196,6 +196,19 @@ def fmt_eta(sec: float) -> str:
     return f"{h}h{m:02d}m"
 
 
+def detect_v4_iface():
+    """Detect IPv4 egress interface when default route lives in a non-main table (e.g. WARP)."""
+    try:
+        r0 = subprocess.run(["ip", "-4", "route", "show", "default"], capture_output=True, text=True, timeout=3)
+        if r0.stdout.strip():
+            return None
+        r1 = subprocess.run(["ip", "-4", "route", "get", "1.1.1.1"], capture_output=True, text=True, timeout=3)
+        m = re.search(r"\bdev\s+(\S+)", r1.stdout)
+        return m.group(1) if m else None
+    except Exception:
+        return None
+
+
 def run_masscan(targets, ports: str, rate: int, wait_sec: int = 2):
     if not shutil.which("masscan"):
         raise RuntimeError("masscan 未安装，请先执行 apt-get install -y masscan")
@@ -222,6 +235,10 @@ def run_masscan(targets, ports: str, rate: int, wait_sec: int = 2):
             "--wait", str(wait_sec),
             "-oL", out_file,
         ]
+        iface = detect_v4_iface()
+        if iface:
+            cmd.extend(["--interface", iface])
+            print(f"[*] 检测到非默认路由表接口，自动指定 --interface {iface}", flush=True)
         print(f"[*] Stage 1: masscan 全端口扫描 ({total_ips} 个 IP, 端口 {ports}, 速率 {rate} pps)...", flush=True)
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
         buf = bytearray()
@@ -424,9 +441,19 @@ def main():
                             open_pairs.append((str(ip_obj), pt))
             print(f"[*] 少端口模式(IPv4): 跳过 masscan，直接并发检测 {len(open_pairs)} 个目标...", flush=True)
         else:
-            scanned = run_masscan(v4_nets, args.ports, args.rate)
-            print(f"[*] Stage 1 (IPv4) 完成: 共发现 {len(scanned)} 个开放端口", flush=True)
-            open_pairs.extend(scanned)
+            try:
+                scanned = run_masscan(v4_nets, args.ports, args.rate)
+                print(f"[*] Stage 1 (IPv4) 完成: 共发现 {len(scanned)} 个开放端口", flush=True)
+                open_pairs.extend(scanned)
+            except Exception as e:
+                print(f"[!] masscan 不可用 ({e})，自动切换为异步 TCP 扫描...", flush=True)
+                v4_ips = []
+                for net_str in v4_nets:
+                    net = ipaddress.ip_network(net_str, strict=False)
+                    if net.num_addresses <= 4096:
+                        v4_ips.extend(str(h) for h in (net.hosts() if net.num_addresses > 2 else [net.network_address]))
+                if v4_ips:
+                    open_pairs.extend(asyncio.run(scan_v6_ports(v4_ips, args.ports)))
 
     if v6_ips:
         if small_ports is not None:
