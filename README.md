@@ -54,4 +54,21 @@ curl -sSL "http://<主控服务器IP>:8900/join.sh?token=<你的集群Token>" | 
 | `agent.py` | 节点守护进程，负责心跳上报、领取扫描任务、远程更新与自卸载 |
 | `scan.py` | 核心扫描引擎（IPv4 `masscan` + IPv6 高并发探测 + `ipv4.090227.xyz` 校验） |
 | `install.sh` | 主控端一键部署脚本（自动启动 Master 与本机 Agent） |
+| `uninstall.sh` | 一键彻底卸载脚本（主控与各系统 Agent 节点通用） |
 | `proxyip-master.service` | Master systemd 服务单元 |
+
+---
+
+## 卸载命令（主控 / Agent 节点通用）
+
+即使主控面板服务器宕机无法从网页点击卸载，也可以直接在任意服务器上执行下面的一键卸载命令（兼容 Debian / Ubuntu / Alpine / CentOS）：
+
+```bash
+curl -sSL https://raw.githubusercontent.com/chinahch/proxy/main/uninstall.sh | sudo bash
+```
+
+如果本地已有仓库目录，也可以直接运行：
+
+```bash
+sudo bash uninstall.sh
+```
