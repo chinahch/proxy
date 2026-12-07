@@ -259,6 +259,7 @@ def format_txt_lines(results: list) -> list:
         return []
     headers = ["IP及端口", "TCP延迟", "代理耗时", "出口IP", "地区", "ASN", "来源节点"]
     aligns = ["left", "right", "right", "left", "left", "right", "left"]
+    min_spans = [24, 16, 16, 24, 8, 16, 24]
     rows = []
     for r in results:
         tcp_str = f"{r['tcp_ms']} ms" if r.get("tcp_ms") is not None else "-"
@@ -272,15 +273,16 @@ def format_txt_lines(results: list) -> list:
             str(r.get("asn", "")),
             str(r.get("node", "")),
         ])
-    widths = [
-        max(_disp_width(headers[i]), max(_disp_width(row[i]) for row in rows))
-        for i in range(len(headers))
-    ]
-    border = "+" + "+".join("-" * (w + 2) for w in widths) + "+"
-    header_line = "| " + " | ".join(_pad_cell(headers[i], widths[i], aligns[i]) for i in range(len(headers))) + " |"
+    spans = []
+    for i in range(len(headers)):
+        mw = max(_disp_width(headers[i]), max(_disp_width(row[i]) for row in rows))
+        span = ((mw + 3 + 7) // 8) * 8
+        spans.append(max(min_spans[i], span))
+    border = "+" + "+".join("-" * (sp - 1) for sp in spans) + "+"
+    header_line = "|" + "|".join(" " + _pad_cell(headers[i], spans[i] - 3, aligns[i]) + "\t" for i in range(len(headers))) + "|"
     out = [f"有效 ProxyIP 扫描结果（{len(results)}条）", "", border, header_line, border]
     for row in rows:
-        out.append("| " + " | ".join(_pad_cell(row[i], widths[i], aligns[i]) for i in range(len(headers))) + " |")
+        out.append("|" + "|".join(" " + _pad_cell(row[i], spans[i] - 3, aligns[i]) + "\t" for i in range(len(headers))) + "|")
     out.append(border)
     return out
 
@@ -606,6 +608,7 @@ function exportTxt(){
   const bn = document.getElementById('batchName').value.trim();
   const headers = ['IP及端口', 'TCP延迟', '代理耗时', '出口IP', '地区', 'ASN', '来源节点'];
   const aligns = ['left', 'right', 'right', 'left', 'left', 'right', 'left'];
+  const minSpans = [24, 16, 16, 24, 8, 16, 24];
   const rows = lastResults.map(x=>[
     String(x.target || ''),
     x.tcp_ms != null ? x.tcp_ms + ' ms' : '-',
@@ -615,11 +618,14 @@ function exportTxt(){
     String(x.asn || ''),
     String(x.node || '')
   ]);
-  const widths = headers.map((h, i)=>Math.max(dispW(h), ...rows.map(r=>dispW(r[i]))));
-  const border = '+' + widths.map(w=>'-'.repeat(w + 2)).join('+') + '+';
-  const hdrLine = '| ' + headers.map((h, i)=>padCell(h, widths[i], aligns[i])).join(' | ') + ' |';
-  const lines = [`有效 ProxyIP 扫描结果（${lastResults.length}条）`, '', border, hdrLine, border];
-  for(const r of rows) lines.push('| ' + r.map((v, i)=>padCell(v, widths[i], aligns[i])).join(' | ') + ' |');
+  const spans = headers.map((h, i)=>{
+    const mw = Math.max(dispW(h), ...rows.map(r=>dispW(r[i])));
+    return Math.max(minSpans[i], Math.ceil((mw + 3) / 8) * 8);
+  });
+  const border = '+' + spans.map(sp=>'-'.repeat(sp - 1)).join('+') + '+';
+  const fmtRow = (r)=>'|' + r.map((v, i)=>' ' + padCell(v, spans[i] - 3, aligns[i]) + '\t').join('|') + '|';
+  const lines = [`有效 ProxyIP 扫描结果（${lastResults.length}条）`, '', border, fmtRow(headers), border];
+  for(const r of rows) lines.push(fmtRow(r));
   lines.push(border);
   const blob = new Blob([lines.join('\n') + '\n'], {type:'text/plain'});
   const a = document.createElement('a');
